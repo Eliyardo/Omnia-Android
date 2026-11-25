@@ -53,6 +53,7 @@ class Socks5Server(
         private const val PRE_AUTH_TIMEOUT_MS = 5000
         private const val RELAY_IDLE_TIMEOUT_MS = 900_000 // 15-minute idle timeout to balance long-lived sessions and anti-DoS
         private const val MAX_CONCURRENT_CONNECTIONS = 64
+        private const val POOL_THREADS = MAX_CONCURRENT_CONNECTIONS * 2 + 2
         private const val CHANNEL_CAPACITY = 128
     }
     
@@ -60,7 +61,7 @@ class Socks5Server(
     private val running = AtomicBoolean(false)
     private val activeConnections = AtomicInteger(0)
     private val activeSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
-    private val proxyExecutor = java.util.concurrent.Executors.newFixedThreadPool(MAX_CONCURRENT_CONNECTIONS)
+    private val proxyExecutor = java.util.concurrent.Executors.newFixedThreadPool(POOL_THREADS)
     private val proxyDispatcher = proxyExecutor.asCoroutineDispatcher()
     private val scope = CoroutineScope(proxyDispatcher + SupervisorJob())
     

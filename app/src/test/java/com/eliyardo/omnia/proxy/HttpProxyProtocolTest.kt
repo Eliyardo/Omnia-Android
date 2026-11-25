@@ -103,4 +103,26 @@ class HttpProxyProtocolTest {
         assertEquals(8080, port)
         assertEquals("/api/v1/data?query=test", relativePath)
     }
+
+    @Test
+    fun testPlainHttpHeaderRewritingPlacesConnectionCloseInsideHeaders() {
+        val raw = "GET http://example.com/test HTTP/1.1\r\n" +
+            "Host: example.com\r\n" +
+            "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n" +
+            "Proxy-Connection: keep-alive\r\n" +
+            "Connection: keep-alive\r\n" +
+            "User-Agent: OmniaTest/1.0\r\n" +
+            "\r\n"
+        val lines = raw.split("\r\n")
+        val server = HttpProxyServer(tunnelEngine = engine)
+
+        val rewritten = server.buildRewrittenPlainHttpRequest("GET", "/test", lines)
+
+        val expected = "GET /test HTTP/1.1\r\n" +
+            "Host: example.com\r\n" +
+            "User-Agent: OmniaTest/1.0\r\n" +
+            "Connection: close\r\n" +
+            "\r\n"
+        assertEquals(expected, rewritten)
+    }
 }

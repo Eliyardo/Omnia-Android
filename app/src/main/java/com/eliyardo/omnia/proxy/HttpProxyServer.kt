@@ -33,6 +33,7 @@ class HttpProxyServer(
         private const val RELAY_IDLE_TIMEOUT_MS = 900_000 // 15-minute idle timeout to balance long-lived sessions and anti-DoS
         private const val MAX_HEADER_SIZE = 8192
         private const val MAX_CONCURRENT_CONNECTIONS = 64
+        private const val POOL_THREADS = MAX_CONCURRENT_CONNECTIONS * 2 + 2
         private const val CHANNEL_CAPACITY = 128
     }
     
@@ -40,7 +41,7 @@ class HttpProxyServer(
     private val running = AtomicBoolean(false)
     private val activeConnections = AtomicInteger(0)
     private val activeSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
-    private val proxyExecutor = java.util.concurrent.Executors.newFixedThreadPool(MAX_CONCURRENT_CONNECTIONS)
+    private val proxyExecutor = java.util.concurrent.Executors.newFixedThreadPool(POOL_THREADS)
     private val proxyDispatcher = proxyExecutor.asCoroutineDispatcher()
     private val scope = CoroutineScope(proxyDispatcher + SupervisorJob())
     
@@ -457,19 +458,8 @@ class HttpProxyServer(
         }
         
         // Rewrite request line to relative URI and forward
-        val version = headerLines[0].split(" ").last()
-        val rewrittenRequest = StringBuilder()
-        rewrittenRequest.append("$method $path $version\r\n")
-        
-        for (i in 1 until headerLines.size) {
-            val line = headerLines[i]
-            if (line.startsWith("Proxy-", ignoreCase = true)) continue
-            if (line.startsWith("Connection:", ignoreCase = true)) continue
-            rewrittenRequest.append("$line\r\n")
-        }
-        rewrittenRequest.append("Connection: close\r\n\r\n")
-        
-        val sent = tunnelEngine.sendData(connId, rewrittenRequest.toString().toByteArray())
+        val rewrittenRequest = buildRewrittenPlainHttpRequest(method, path, headerLines)
+        val sent = tunnelEngine.sendData(connId, rewrittenRequest.toByteArray(Charsets.US_ASCII))
         if (sent < 0) {
             tunnelEngine.closeConnection(connId)
             sendErrorResponse(clientOutput, 502, "Bad Gateway - failed to send request")
@@ -521,6 +511,26 @@ class HttpProxyServer(
         }
     }
     
+    internal fun buildRewrittenPlainHttpRequest(
+        method: String,
+        path: String,
+        headerLines: List<String>
+    ): String {
+        val version = headerLines.firstOrNull()?.split(" ")?.lastOrNull()?.ifBlank { "HTTP/1.1" } ?: "HTTP/1.1"
+        val rewrittenRequest = StringBuilder()
+        rewrittenRequest.append("$method $path $version\r\n")
+
+        for (i in 1 until headerLines.size) {
+            val line = headerLines[i]
+            if (line.isEmpty()) continue
+            if (line.startsWith("Proxy-", ignoreCase = true)) continue
+            if (line.startsWith("Connection:", ignoreCase = true)) continue
+            rewrittenRequest.append("$line\r\n")
+        }
+        rewrittenRequest.append("Connection: close\r\n\r\n")
+        return rewrittenRequest.toString()
+    }
+
     internal fun readHttpHeaders(input: InputStream): ByteArray? {
         val buffer = ByteArray(MAX_HEADER_SIZE)
         var offset = 0

@@ -118,6 +118,7 @@ class ProxyVpnService : VpnService() {
     @Volatile private var cachedSplitTunnelApps: Set<String> = emptySet()
 
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+    private var connectJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempts = 0
     private val MAX_RECONNECT_ATTEMPTS = 5
@@ -307,7 +308,8 @@ class ProxyVpnService : VpnService() {
                     val scope = ensureServiceScope()
                     setupCallbacks()
 
-                    scope.launch {
+                    connectJob?.cancel()
+                    connectJob = scope.launch {
                         if (profileContent.isNullOrBlank() && !profileId.isNullOrBlank()) {
                             profileContent = withContext(Dispatchers.IO) {
                                 profileManager.getProfileContent(profileId)
@@ -315,6 +317,7 @@ class ProxyVpnService : VpnService() {
                             lastProfileContent = profileContent
                         }
 
+                        if (!isActive || isUserInitiatedDisconnect) return@launch
                         applyDnsSettings()
 
                         val isTunMode = settings.tunnelMode.first() == AppSettings.TUNNEL_MODE_TUN
@@ -362,7 +365,7 @@ class ProxyVpnService : VpnService() {
                         }
 
                         val contentToConnect = profileContent
-                        if (!contentToConnect.isNullOrEmpty()) {
+                        if (!contentToConnect.isNullOrEmpty() && isActive && !isUserInitiatedDisconnect) {
                             withContext(Dispatchers.IO) {
                                 tunnelEngine.connect(
                                     profileContent = contentToConnect,
@@ -619,6 +622,8 @@ class ProxyVpnService : VpnService() {
     fun disconnect() {
         isUserInitiatedDisconnect = true
         isKillSwitchBlocking = false
+        connectJob?.cancel()
+        connectJob = null
         val scope = ensureServiceScope()
         scope.launch(Dispatchers.IO) {
             try {
@@ -966,6 +971,8 @@ class ProxyVpnService : VpnService() {
             nm?.cancel(NOTIFICATION_ID)
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {}
+        connectJob?.cancel()
+        connectJob = null
         reconnectJob?.cancel()
         listenersJob?.cancel()
         proxyStartJob?.cancel()

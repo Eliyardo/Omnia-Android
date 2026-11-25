@@ -672,6 +672,10 @@ void LwipTunnel::dnsFoundCb(const char* name, const ip_addr_t* ipaddr, void* cal
             if (conn && conn->tcp_pcb) {
                 struct tcp_pcb* pcb = static_cast<struct tcp_pcb*>(conn->tcp_pcb);
                 conn->tcp_pcb = nullptr;
+                tcp_arg(pcb, nullptr);
+                tcp_recv(pcb, nullptr);
+                tcp_err(pcb, nullptr);
+                tcp_sent(pcb, nullptr);
                 tcp_abort(pcb);
             }
             g_activeLwipTunnel->engine->onLwipError((int)connId, "DNS resolution failed");
