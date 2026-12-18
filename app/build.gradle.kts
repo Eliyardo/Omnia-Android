@@ -60,12 +60,18 @@ android {
             val aliases = ks.aliases().toList()
             val requireStrictSigning = System.getenv("REQUIRE_RELEASE_SIGNING") == "true"
             if (releaseKeyAlias.isNullOrBlank() || !ks.containsAlias(releaseKeyAlias)) {
-                if (requireStrictSigning) {
-                    throw GradleException("REQUIRE_RELEASE_SIGNING=true, but KEY_ALIAS is missing or not found in keystore.")
-                }
-                val matching = aliases.firstOrNull { a -> ks.isKeyEntry(a) } ?: aliases.firstOrNull()
-                if (matching != null) {
-                    releaseKeyAlias = matching
+                val keyEntries = aliases.filter { a -> ks.isKeyEntry(a) }
+                if (keyEntries.size == 1) {
+                    releaseKeyAlias = keyEntries.first()
+                } else if (requireStrictSigning) {
+                    throw GradleException(
+                        "REQUIRE_RELEASE_SIGNING=true, but KEY_ALIAS is missing/invalid and keystore has ${keyEntries.size} key entries."
+                    )
+                } else {
+                    val matching = keyEntries.firstOrNull() ?: aliases.firstOrNull()
+                    if (matching != null) {
+                        releaseKeyAlias = matching
+                    }
                 }
             }
         } catch (e: GradleException) {
