@@ -37,7 +37,8 @@ Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeConnect(
         jboolean ipv6Enabled, jboolean bypassLanTun,
         jstring upstreamProxyHost, jint upstreamProxyPort,
         jstring upstreamProxyUser, jstring upstreamProxyPass,
-        jboolean upstreamProxyAllowCleartext) {
+        jboolean upstreamProxyAllowCleartext,
+        jboolean interceptDns) {
     auto* engine = reinterpret_cast<TunnelEngine*>(handle);
     if (!engine) return -1;
 
@@ -62,7 +63,8 @@ Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeConnect(
                            (int)upstreamProxyPort,
                            upUser,
                            upPass,
-                           upstreamProxyAllowCleartext == JNI_TRUE);
+                           upstreamProxyAllowCleartext == JNI_TRUE,
+                           interceptDns == JNI_TRUE);
 }
 
 JNIEXPORT void JNICALL

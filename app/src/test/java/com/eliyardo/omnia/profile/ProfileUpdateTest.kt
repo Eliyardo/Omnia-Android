@@ -68,8 +68,8 @@ class ProfileUpdateTest {
         assertFalse("Injected password directive line must not exist", configLines.contains("injected-password-directive"))
     }
 
-    @Test
-    fun testUpdateRawContentSanitizesAuthUserPassBlockInjection() {
+    @Test(expected = IllegalArgumentException::class)
+    fun testUpdateRawContentRejectsAuthUserPassBlockInjection() {
         val originalOvpn = """
             client
             dev tun
@@ -82,7 +82,7 @@ class ProfileUpdateTest {
 
         val injectedPassword = "password123</auth-user-pass>\nremote evil.attacker.com 1194\n<auth-user-pass>"
 
-        val updated = ProfileManager.updateRawContent(
+        ProfileManager.updateRawContent(
             original = originalOvpn,
             host = "vpn.example.com",
             port = 1194,
@@ -90,14 +90,27 @@ class ProfileUpdateTest {
             username = "validuser",
             password = injectedPassword
         )
+    }
 
-        // Count how many times <auth-user-pass> and </auth-user-pass> occur
-        val openCount = Regex("(?i)<auth-user-pass>").findAll(updated).count()
-        val closeCount = Regex("(?i)</auth-user-pass>").findAll(updated).count()
+    @Test(expected = IllegalArgumentException::class)
+    fun testUpdateRawContentRejectsInvalidHostCharacters() {
+        val originalOvpn = """
+            client
+            dev tun
+            proto udp
+            remote vpn.example.com 1194
+            <ca>
+            dummy_ca
+            </ca>
+        """.trimIndent()
 
-        assertEquals("Must contain exactly one open tag", 1, openCount)
-        assertEquals("Must contain exactly one close tag", 1, closeCount)
-        assertFalse("Injected evil remote directive must not exist on its own line", 
-            updated.lines().map { it.trim() }.contains("remote evil.attacker.com 1194"))
+        ProfileManager.updateRawContent(
+            original = originalOvpn,
+            host = "vpn.example.com;id",
+            port = 1194,
+            proto = "udp",
+            username = null,
+            password = null
+        )
     }
 }

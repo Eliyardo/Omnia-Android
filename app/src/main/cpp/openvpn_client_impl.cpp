@@ -146,7 +146,7 @@ int OpenVpnClientImpl::tun_builder_establish() {
              m_tunFd, dupFd, m_assignedIp.c_str(), m_prefixLength, m_gateway.c_str());
 
         if (m_engine) {
-            m_engine->onTunnelEstablished(m_assignedIp, m_prefixLength, m_gateway, m_dnsServers);
+            m_engine->onTunnelEstablished(m_assignedIp, m_prefixLength, m_gateway, m_dnsServers, m_mtu);
         }
         return dupFd;
     } else {
@@ -155,6 +155,7 @@ int OpenVpnClientImpl::tun_builder_establish() {
              m_assignedIp.c_str(), m_prefixLength, m_assignedIpv6.c_str(), m_prefixLengthIpv6, m_mtu);
 
         if (m_engine) {
+            m_engine->callbacks.serverDnsPushed(m_dnsServers);
             int vpnFd = m_engine->callbacks.establishVpn(
                 m_assignedIp, m_prefixLength,
                 m_assignedIpv6, m_prefixLengthIpv6,
@@ -163,6 +164,9 @@ int OpenVpnClientImpl::tun_builder_establish() {
             );
             LOGI("tun_builder_establish [TUN Mode]: Received vpnFd=%d (rerouteIpv4=%d, rerouteIpv6=%d, routes=%zu, excluded=%zu)",
                  vpnFd, m_rerouteGwIpv4 ? 1 : 0, m_rerouteGwIpv6 ? 1 : 0, m_routes.size(), m_excludedRoutes.size());
+            if (vpnFd >= 0 && m_engine->isDnsInterceptEnabled()) {
+                return m_engine->wrapTunFdForDnsIntercept(vpnFd);
+            }
             return vpnFd;
         }
         return -1;

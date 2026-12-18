@@ -68,20 +68,48 @@ class SecurityPolicyTest {
 
     @Test
     fun testConstantTimeCredentialComparison() {
-        val secretPassword = "correct_horse_battery_staple"
-        val wrongPassword = "correct_horse_battery_staplE"
+        val engine = com.eliyardo.omnia.tunnel.TunnelEngine()
+        val server = object : com.eliyardo.omnia.proxy.ProxyServerBase(
+            tag = "TestProxy",
+            tunnelEngine = engine,
+            bindAddress = "127.0.0.1",
+            port = 0,
+            authRequired = true,
+            authUsername = "alice",
+            authPassword = "correct_horse_battery_staple",
+            remoteDns = true
+        ) {
+            override fun onConnectionLimitReached(clientSocket: java.net.Socket) {}
+            override suspend fun handleClient(clientSocket: java.net.Socket) {}
+            fun check(u: String, p: String): Boolean =
+                verifyCredentialsConstantTime(u.toByteArray(Charsets.UTF_8), p.toByteArray(Charsets.UTF_8))
+        }
 
-        val match = MessageDigest.isEqual(
-            secretPassword.toByteArray(Charsets.UTF_8),
-            secretPassword.toByteArray(Charsets.UTF_8)
-        )
-        val mismatch = MessageDigest.isEqual(
-            secretPassword.toByteArray(Charsets.UTF_8),
-            wrongPassword.toByteArray(Charsets.UTF_8)
-        )
+        assertTrue("Valid credentials must pass", server.check("alice", "correct_horse_battery_staple"))
+        assertFalse("Wrong password case must fail", server.check("alice", "correct_horse_battery_staplE"))
+        assertFalse("Wrong username must fail", server.check("bob", "correct_horse_battery_staple"))
+    }
 
-        assertTrue("Identical passwords must match", match)
-        assertFalse("Different passwords must not match", mismatch)
+    @Test
+    fun testBlankConfiguredCredentialsAlwaysFailAuth() {
+        val engine = com.eliyardo.omnia.tunnel.TunnelEngine()
+        val server = object : com.eliyardo.omnia.proxy.ProxyServerBase(
+            tag = "TestProxy",
+            tunnelEngine = engine,
+            bindAddress = "127.0.0.1",
+            port = 0,
+            authRequired = true,
+            authUsername = "",
+            authPassword = "",
+            remoteDns = true
+        ) {
+            override fun onConnectionLimitReached(clientSocket: java.net.Socket) {}
+            override suspend fun handleClient(clientSocket: java.net.Socket) {}
+            fun check(u: String, p: String): Boolean =
+                verifyCredentialsConstantTime(u.toByteArray(Charsets.UTF_8), p.toByteArray(Charsets.UTF_8))
+        }
+
+        assertFalse("Empty configured credentials must never match", server.check("", ""))
     }
 
     @Test
@@ -91,15 +119,13 @@ class SecurityPolicyTest {
     }
 
     @Test
-    fun testDnsResolveIpsForPreconfiguredProviders() {
-        val cloudflare = AppSettings.resolveDnsIps(AppSettings.DNS_PROVIDER_CLOUDFLARE, "", "")
-        assertNotNull(cloudflare)
-        assertEquals("1.1.1.1", cloudflare!!.first)
-        assertEquals("1.0.0.1", cloudflare.second)
+    fun testDnsResolveIpsForCustomProviders() {
+        val valid = AppSettings.resolveDnsIps(AppSettings.DNS_PROVIDER_CUSTOM, "1.1.1.1", "1.0.0.1")
+        assertNotNull(valid)
+        assertEquals("1.1.1.1", valid!!.first)
+        assertEquals("1.0.0.1", valid.second)
 
-        val quad9 = AppSettings.resolveDnsIps(AppSettings.DNS_PROVIDER_QUAD9, "", "")
-        assertNotNull(quad9)
-        assertEquals("9.9.9.9", quad9!!.first)
-        assertEquals("149.112.112.112", quad9.second)
+        val invalidDomain = AppSettings.resolveDnsIps(AppSettings.DNS_PROVIDER_CUSTOM, "dns.google", "")
+        assertNull("Plain DNS resolver must reject non-IP domains to prevent bootstrap leaks", invalidDomain)
     }
 }

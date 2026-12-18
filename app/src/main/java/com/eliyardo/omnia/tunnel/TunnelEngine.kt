@@ -1,6 +1,7 @@
 package com.eliyardo.omnia.tunnel
 
 import android.util.Log
+import com.eliyardo.omnia.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,7 +54,6 @@ class TunnelEngine {
         fun onUdpClosed(connId: Int, reason: String)
     }
     
-    @Synchronized
     fun initialize(): Boolean {
         handleLock.writeLock().lock()
         try {
@@ -65,7 +65,6 @@ class TunnelEngine {
         }
     }
     
-    @Synchronized
     fun connect(
         profileContent: String,
         username: String? = null,
@@ -81,17 +80,21 @@ class TunnelEngine {
         upstreamProxyPort: Int = 0,
         upstreamProxyUser: String = "",
         upstreamProxyPass: String = "",
-        upstreamProxyAllowCleartext: Boolean = false
+        upstreamProxyAllowCleartext: Boolean = false,
+        interceptDns: Boolean = false
     ): Boolean {
         handleLock.writeLock().lock()
         try {
             if (nativeHandle == 0L) {
-                Log.i(TAG, "Engine not initialized yet, initializing...")
+                if (BuildConfig.DEBUG) Log.i(TAG, "Engine not initialized yet, initializing...")
                 if (!initialize()) {
                     Log.e(TAG, "Failed to initialize native engine")
                     return false
                 }
             }
+            lastStatsTime = 0L
+            lastBytesIn = 0L
+            lastBytesOut = 0L
             _state.value = TunnelState.Connecting()
             return try {
                 nativeConnect(
@@ -110,7 +113,8 @@ class TunnelEngine {
                     upstreamProxyPort,
                     upstreamProxyUser,
                     upstreamProxyPass,
-                    upstreamProxyAllowCleartext
+                    upstreamProxyAllowCleartext,
+                    interceptDns
                 ) == 0
             } catch (t: Throwable) {
                 Log.e(TAG, "nativeConnect threw exception", t)
@@ -122,7 +126,6 @@ class TunnelEngine {
         }
     }
     
-    @Synchronized
     fun disconnect() {
         handleLock.writeLock().lock()
         try {
@@ -140,7 +143,6 @@ class TunnelEngine {
         }
     }
     
-    @Synchronized
     fun destroy() {
         handleLock.writeLock().lock()
         try {
@@ -250,7 +252,7 @@ class TunnelEngine {
     
     @androidx.annotation.Keep
     fun onVpnStateChanged(state: Int, message: String) {
-        Log.d(TAG, "VPN state changed: $state - $message")
+        if (BuildConfig.DEBUG) Log.d(TAG, "VPN state changed: $state - $message")
         _state.value = when (state) {
             0 -> TunnelState.Disconnected
             1 -> TunnelState.Connecting(message)
@@ -316,8 +318,8 @@ class TunnelEngine {
         when {
             level <= 1 -> Log.e(TAG, message)
             level == 2 -> Log.w(TAG, message)
-            level == 3 -> Log.i(TAG, message)
-            else -> Log.d(TAG, message)
+            level == 3 && BuildConfig.DEBUG -> Log.i(TAG, message)
+            BuildConfig.DEBUG -> Log.d(TAG, message)
         }
     }
 
@@ -334,6 +336,8 @@ class TunnelEngine {
     }
 
     var onProtectSocketCallback: ((socket: Int) -> Boolean)? = null
+    var onServerDnsPushedCallback: ((servers: Array<String>) -> Unit)? = null
+    var onTunDnsQueryCallback: ((query: ByteArray) -> ByteArray?)? = null
     var onEstablishVpnCallback: ((
         ip: String,
         prefix: Int,
@@ -349,7 +353,17 @@ class TunnelEngine {
 
     @androidx.annotation.Keep
     fun onProtectSocket(socket: Int): Boolean {
-        return onProtectSocketCallback?.invoke(socket) ?: true
+        return onProtectSocketCallback?.invoke(socket) ?: false
+    }
+
+    @androidx.annotation.Keep
+    fun onServerDnsPushed(servers: Array<String>) {
+        onServerDnsPushedCallback?.invoke(servers)
+    }
+
+    @androidx.annotation.Keep
+    fun onTunDnsQuery(query: ByteArray): ByteArray? {
+        return onTunDnsQueryCallback?.invoke(query)
     }
 
     @androidx.annotation.Keep
@@ -401,7 +415,8 @@ class TunnelEngine {
         upstreamProxyPort: Int,
         upstreamProxyUser: String,
         upstreamProxyPass: String,
-        upstreamProxyAllowCleartext: Boolean
+        upstreamProxyAllowCleartext: Boolean,
+        interceptDns: Boolean
     ): Int
     private external fun nativeDisconnect(handle: Long)
     private external fun nativeDestroy(handle: Long)

@@ -24,7 +24,7 @@ This document lists all direct and transitive third-party libraries, native comp
 - **Asio**: Distributed under the Boost Software License, Version 1.0. Copyright (c) 2003-2023 Christopher M. Kohlhoff.
 - **{fmt}**: Distributed under the MIT license. Copyright (c) 2012 - present, Victor Zverovich and {fmt} contributors.
 - **LZ4**: Library (`lib/`) licensed under the BSD 2-Clause License. Copyright (c) 2011-2020, Yann Collet.
-- **OpenSSL & KDAB**: Licensed under the Apache License 2.0. Copyright (c) 1998-2023 The OpenSSL Project Authors. Copyright (c) 2013-2023 Klarälvdalens Datakonsult AB (KDAB). All 24 prebuilt binaries are cryptographically pinned with SHA-256 digests in `app/src/main/cpp/OPENSSL_CHECKSUMS.sha256` and automatically verified in CI.
+- **OpenSSL & KDAB**: Licensed under the Apache License 2.0. Copyright (c) 1998-2023 The OpenSSL Project Authors. Copyright (c) 2013-2023 Klarälvdalens Datakonsult AB (KDAB). All 6 static prebuilt archives (`libcrypto.a`, `libssl.a` for `arm64-v8a`, `armeabi-v7a`, `x86_64`) are cryptographically pinned with SHA-256 digests in `app/src/main/cpp/OPENSSL_CHECKSUMS.sha256` and automatically verified in CI. Note: OpenSSL 3.1.x reached EOL on 2025-03-14; upgrading to OpenSSL 3.5 LTS (supported through 2030-04-08) is recommended for future releases.
 
 ---
 

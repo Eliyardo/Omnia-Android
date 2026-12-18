@@ -17,8 +17,14 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.eliyardo.omnia.BuildConfig
 import com.eliyardo.omnia.OmniaApp
 import com.eliyardo.omnia.R
+import com.eliyardo.omnia.dns.DirectInTunnelTransport
+import com.eliyardo.omnia.dns.DnsConfig
+import com.eliyardo.omnia.dns.DnsProtocol
+import com.eliyardo.omnia.dns.ProxyEngineTransport
+import com.eliyardo.omnia.dns.TunnelDnsResolver
 import com.eliyardo.omnia.profile.ProfileManager
 import com.eliyardo.omnia.proxy.HttpProxyServer
 import com.eliyardo.omnia.proxy.Socks5Server
@@ -38,6 +44,7 @@ class ProxyVpnService : VpnService() {
     companion object {
         private const val TAG = "OmniaVpnService"
         private const val NOTIFICATION_ID = 1
+        const val TUN_DNS_INTERCEPT_IP = "198.18.0.53"
 
         const val ACTION_CONNECT = "com.eliyardo.omnia.action.CONNECT"
         const val ACTION_DISCONNECT = "com.eliyardo.omnia.action.DISCONNECT"
@@ -111,8 +118,14 @@ class ProxyVpnService : VpnService() {
     @Volatile private var isUserInitiatedDisconnect: Boolean = false
     @Volatile private var isKillSwitchBlocking: Boolean = false
     @Volatile private var cachedDnsProvider: String = AppSettings.DNS_PROVIDER_SERVER
+    @Volatile private var cachedCustomDnsProtocol: String = DnsProtocol.UDP.id
     @Volatile private var cachedCustomDnsPrimary: String = ""
     @Volatile private var cachedCustomDnsSecondary: String = ""
+    @Volatile private var cachedCustomDnsBootstrapProtocol: String = DnsProtocol.UDP.id
+    @Volatile private var cachedCustomDnsBootstrap: String = ""
+    @Volatile private var cachedServerPushedDns: List<String> = emptyList()
+    @Volatile private var activeTunDnsResolver: TunnelDnsResolver? = null
+    @Volatile private var activeProxyDnsResolver: TunnelDnsResolver? = null
     @Volatile private var cachedSplitTunnelEnabled: Boolean = false
     @Volatile private var cachedSplitTunnelMode: String = AppSettings.SPLIT_TUNNEL_ALLOWLIST
     @Volatile private var cachedSplitTunnelApps: Set<String> = emptySet()
@@ -191,6 +204,15 @@ class ProxyVpnService : VpnService() {
         tunnelEngine.onEstablishVpnCallback = { ip, prefix, ipv6, ipv6Prefix, mtu, dns, routes, rerouteGwIpv4, rerouteGwIpv6, excludedRoutes ->
             establishVpnInterface(ip, prefix, ipv6, ipv6Prefix, mtu, dns, routes, rerouteGwIpv4, rerouteGwIpv6, excludedRoutes)
         }
+        tunnelEngine.onServerDnsPushedCallback = { servers ->
+            val list = servers.toList()
+            cachedServerPushedDns = list
+            activeTunDnsResolver?.updateServerPushedDns(list)
+            activeProxyDnsResolver?.updateServerPushedDns(list)
+        }
+        tunnelEngine.onTunDnsQueryCallback = { query ->
+            activeTunDnsResolver?.forwardRawQuery(query)
+        }
     }
 
     private fun setupServiceListeners() {
@@ -218,6 +240,12 @@ class ProxyVpnService : VpnService() {
                 }
             }
             launch {
+                settings.customDnsProtocol.collect {
+                    cachedCustomDnsProtocol = it
+                    applyDnsSettings()
+                }
+            }
+            launch {
                 settings.customDnsPrimary.collect {
                     cachedCustomDnsPrimary = it
                     applyDnsSettings()
@@ -226,6 +254,18 @@ class ProxyVpnService : VpnService() {
             launch {
                 settings.customDnsSecondary.collect {
                     cachedCustomDnsSecondary = it
+                    applyDnsSettings()
+                }
+            }
+            launch {
+                settings.customDnsBootstrapProtocol.collect {
+                    cachedCustomDnsBootstrapProtocol = it
+                    applyDnsSettings()
+                }
+            }
+            launch {
+                settings.customDnsBootstrap.collect {
+                    cachedCustomDnsBootstrap = it
                     applyDnsSettings()
                 }
             }
@@ -350,7 +390,9 @@ class ProxyVpnService : VpnService() {
                         cachedUpstreamProxyPassword = upstreamProxyPass
                         cachedUpstreamProxyAllowCleartext = upstreamProxyCleartext
 
-                        Log.i(TAG, "Starting connection: isTunMode=$isTunMode secLevel=$securityLevel tls13=$enforceTls13 proto=$protoOverride timeout=$connTimeout ipv6=$ipv6Enabled bypassLanTun=$bypassLanTun")
+                        if (BuildConfig.DEBUG) {
+                            Log.i(TAG, "Starting connection: isTunMode=$isTunMode secLevel=$securityLevel tls13=$enforceTls13 proto=$protoOverride timeout=$connTimeout ipv6=$ipv6Enabled bypassLanTun=$bypassLanTun")
+                        }
 
                         // Clean up cross-mode state before connecting
                         if (!isTunMode) {
@@ -366,6 +408,15 @@ class ProxyVpnService : VpnService() {
 
                         val contentToConnect = profileContent
                         if (!contentToConnect.isNullOrEmpty() && isActive && !isUserInitiatedDisconnect) {
+                            val activeDnsCfg = buildActiveCustomDnsConfig()
+                            val shouldInterceptTunDns = isTunMode && activeDnsCfg != null
+                            if (shouldInterceptTunDns) {
+                                activeTunDnsResolver = TunnelDnsResolver(activeDnsCfg, DirectInTunnelTransport()).also {
+                                    it.updateServerPushedDns(cachedServerPushedDns)
+                                }
+                            } else {
+                                activeTunDnsResolver = null
+                            }
                             withContext(Dispatchers.IO) {
                                 tunnelEngine.connect(
                                     profileContent = contentToConnect,
@@ -382,7 +433,8 @@ class ProxyVpnService : VpnService() {
                                     upstreamProxyPort = upstreamProxyPort,
                                     upstreamProxyUser = upstreamProxyUser,
                                     upstreamProxyPass = upstreamProxyPass,
-                                    upstreamProxyAllowCleartext = upstreamProxyCleartext
+                                    upstreamProxyAllowCleartext = upstreamProxyCleartext,
+                                    interceptDns = shouldInterceptTunDns
                                 )
                             }
                         }
@@ -511,21 +563,15 @@ class ProxyVpnService : VpnService() {
 
             // DNS Configuration - guarantee at least one valid DNS server is added to prevent DNS leaks
             var dnsAdded = false
-            val dnsPair = settings.resolveDnsIps(cachedDnsProvider, cachedCustomDnsPrimary, cachedCustomDnsSecondary)
-            if (dnsPair != null) {
+            val activeDnsConfig = buildActiveCustomDnsConfig()
+            if (activeDnsConfig != null) {
                 try {
-                    builder.addDnsServer(dnsPair.first)
+                    builder.addDnsServer(TUN_DNS_INTERCEPT_IP)
+                    builder.addRoute(TUN_DNS_INTERCEPT_IP, 32)
                     dnsAdded = true
+                    Log.i(TAG, "TUN DNS intercept enabled via $TUN_DNS_INTERCEPT_IP -> ${activeDnsConfig.primary.formatDisplay()}")
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to add primary custom DNS server: ${dnsPair.first}", e)
-                }
-                if (dnsPair.second.isNotBlank()) {
-                    try {
-                        builder.addDnsServer(dnsPair.second)
-                        dnsAdded = true
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to add secondary custom DNS server: ${dnsPair.second}", e)
-                    }
+                    Log.w(TAG, "Failed to add TUN DNS intercept IP $TUN_DNS_INTERCEPT_IP", e)
                 }
             }
 
@@ -584,21 +630,76 @@ class ProxyVpnService : VpnService() {
         }
     }
 
+    private fun buildActiveCustomDnsConfig(): DnsConfig? {
+        return AppSettings.resolveCustomDnsConfig(
+            provider = cachedDnsProvider,
+            protocolId = cachedCustomDnsProtocol,
+            customPrimary = cachedCustomDnsPrimary,
+            customSecondary = cachedCustomDnsSecondary,
+            bootstrapProtocolId = cachedCustomDnsBootstrapProtocol,
+            bootstrapRaw = cachedCustomDnsBootstrap
+        )
+    }
+
     private suspend fun applyDnsSettings() {
         try {
             val dnsMode = settings.dnsMode.first()
-            if (dnsMode == AppSettings.DNS_MODE_REMOTE) {
-                val provider = settings.dnsProvider.first()
-                val prim = settings.customDnsPrimary.first()
-                val sec = settings.customDnsSecondary.first()
-                val dnsPair = settings.resolveDnsIps(provider, prim, sec)
-                if (dnsPair != null) {
-                    tunnelEngine.setCustomDns(dnsPair.first, dnsPair.second)
+            val provider = settings.dnsProvider.first()
+            val protocolId = settings.customDnsProtocol.first()
+            val prim = settings.customDnsPrimary.first()
+            val sec = settings.customDnsSecondary.first()
+            val bootProtoId = settings.customDnsBootstrapProtocol.first()
+            val bootRaw = settings.customDnsBootstrap.first()
+
+            cachedDnsProvider = provider
+            cachedCustomDnsProtocol = protocolId
+            cachedCustomDnsPrimary = prim
+            cachedCustomDnsSecondary = sec
+            cachedCustomDnsBootstrapProtocol = bootProtoId
+            cachedCustomDnsBootstrap = bootRaw
+
+            if (dnsMode != AppSettings.DNS_MODE_REMOTE) {
+                activeProxyDnsResolver = null
+                activeTunDnsResolver = null
+                socks5Server?.customDnsResolver = null
+                httpProxyServer?.customDnsResolver = null
+                tunnelEngine.setCustomDns(null, null)
+                return
+            }
+
+            val dnsConfig = AppSettings.resolveCustomDnsConfig(
+                provider, protocolId, prim, sec, bootProtoId, bootRaw
+            )
+
+            if (dnsConfig == null) {
+                // Config Default (OpenVPN server-pushed DNS)
+                activeProxyDnsResolver = null
+                activeTunDnsResolver = null
+                socks5Server?.customDnsResolver = null
+                httpProxyServer?.customDnsResolver = null
+                tunnelEngine.setCustomDns(null, null)
+            } else {
+                // Update Proxy Mode custom resolver (UDP/TCP/DoH/DoT) live
+                val proxyRes = TunnelDnsResolver(dnsConfig, ProxyEngineTransport(tunnelEngine)).also {
+                    it.updateServerPushedDns(cachedServerPushedDns)
+                }
+                activeProxyDnsResolver = proxyRes
+                socks5Server?.customDnsResolver = proxyRes
+                httpProxyServer?.customDnsResolver = proxyRes
+
+                // Update TUN Mode custom resolver (UDP/TCP/DoH/DoT) live
+                val tunRes = TunnelDnsResolver(dnsConfig, DirectInTunnelTransport()).also {
+                    it.updateServerPushedDns(cachedServerPushedDns)
+                }
+                activeTunDnsResolver = tunRes
+
+                // For plain UDP on default port 53, also keep lwIP's native DNS updated
+                if (dnsConfig.protocol == DnsProtocol.UDP && dnsConfig.primary.port == 53) {
+                    val secIp = dnsConfig.secondary?.takeIf { it.port == 53 }?.host ?: dnsConfig.primary.host
+                    tunnelEngine.setCustomDns(dnsConfig.primary.host, secIp)
                 } else {
                     tunnelEngine.setCustomDns(null, null)
                 }
-            } else {
-                tunnelEngine.setCustomDns(null, null)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed applying DNS settings", e)
@@ -695,6 +796,14 @@ class ProxyVpnService : VpnService() {
                 }
                 val effectiveAuth = rawAuthEnabled
 
+                val activeDnsCfg = if (remoteDns) buildActiveCustomDnsConfig() else null
+                val proxyDnsResolver = activeDnsCfg?.let { cfg ->
+                    TunnelDnsResolver(cfg, ProxyEngineTransport(tunnelEngine)).also {
+                        it.updateServerPushedDns(cachedServerPushedDns)
+                    }
+                }
+                activeProxyDnsResolver = proxyDnsResolver
+
                 val s5 = Socks5Server(
                     tunnelEngine = tunnelEngine,
                     bindAddress = effectiveBindAddr,
@@ -703,7 +812,7 @@ class ProxyVpnService : VpnService() {
                     authUsername = authUser,
                     authPassword = authPass,
                     remoteDns = remoteDns
-                )
+                ).also { it.customDnsResolver = proxyDnsResolver }
 
                 val http = HttpProxyServer(
                     tunnelEngine = tunnelEngine,
@@ -713,7 +822,7 @@ class ProxyVpnService : VpnService() {
                     authUsername = authUser,
                     authPassword = authPass,
                     remoteDns = remoteDns
-                )
+                ).also { it.customDnsResolver = proxyDnsResolver }
 
                 if (!isActive) return@withLock
 
@@ -759,6 +868,7 @@ class ProxyVpnService : VpnService() {
             } finally {
                 socks5Server = null
                 httpProxyServer = null
+                activeProxyDnsResolver = null
                 _proxyState.value = ProxyState()
             }
         }
@@ -805,6 +915,7 @@ class ProxyVpnService : VpnService() {
                     val upstreamProxyPass = if (upstreamProxyEnabled) settings.upstreamProxyPassword.first() else ""
                     val upstreamProxyCleartext = settings.upstreamProxyAllowCleartext.first()
 
+                    val shouldInterceptTunDns = isTun && buildActiveCustomDnsConfig() != null
                     withContext(Dispatchers.IO) {
                         tunnelEngine.connect(
                             profileContent = targetContent,
@@ -821,7 +932,8 @@ class ProxyVpnService : VpnService() {
                             upstreamProxyPort = upstreamProxyPort,
                             upstreamProxyUser = upstreamProxyUser,
                             upstreamProxyPass = upstreamProxyPass,
-                            upstreamProxyAllowCleartext = upstreamProxyCleartext
+                            upstreamProxyAllowCleartext = upstreamProxyCleartext,
+                            interceptDns = shouldInterceptTunDns
                         )
                     }
                 }
@@ -831,9 +943,9 @@ class ProxyVpnService : VpnService() {
 
     private fun registerNetworkCallback() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        connectivityCallback = object : ConnectivityManager.NetworkCallback() {
+        val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                Log.d(TAG, "Default network available: $network")
+                if (BuildConfig.DEBUG) Log.d(TAG, "Default network available: $network")
                 try {
                     setUnderlyingNetworks(arrayOf(network))
                 } catch (e: Exception) {
@@ -842,7 +954,7 @@ class ProxyVpnService : VpnService() {
             }
 
             override fun onLost(network: Network) {
-                Log.d(TAG, "Default network lost: $network")
+                if (BuildConfig.DEBUG) Log.d(TAG, "Default network lost: $network")
                 try {
                     setUnderlyingNetworks(null)
                 } catch (e: Exception) {
@@ -856,10 +968,11 @@ class ProxyVpnService : VpnService() {
                 } catch (_: Exception) {}
             }
         }
+        connectivityCallback = callback
 
         try {
-            cm.registerDefaultNetworkCallback(connectivityCallback!!)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            cm.registerDefaultNetworkCallback(callback)
+            if (BuildConfig.DEBUG && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 Log.i(TAG, "Underlying network monitoring active. isAlwaysOn=$isAlwaysOn, isLockdownEnabled=$isLockdownEnabled")
             }
         } catch (e: Exception) {
@@ -867,7 +980,7 @@ class ProxyVpnService : VpnService() {
             val request = NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
-            cm.registerNetworkCallback(request, connectivityCallback!!)
+            cm.registerNetworkCallback(request, callback)
         }
     }
 

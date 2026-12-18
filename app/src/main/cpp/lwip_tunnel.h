@@ -20,12 +20,11 @@
 #include <string>
 #include <mutex>
 #include <atomic>
+#include <memory>
+#include <unordered_map>
 
 /* Forward declaration */
 class TunnelEngine;
-
-class LwipTunnel;
-extern LwipTunnel* g_activeLwipTunnel;
 
 /*
  * LwipTunnel manages the lwIP stack and its virtual network interface.
@@ -33,6 +32,12 @@ extern LwipTunnel* g_activeLwipTunnel;
  */
 class LwipTunnel {
 public:
+    struct CallbackCtx {
+        LwipTunnel* self = nullptr;
+        int connId = -1;
+        CallbackCtx(LwipTunnel* s, int id) : self(s), connId(id) {}
+    };
+
     LwipTunnel(TunnelEngine* engine);
     ~LwipTunnel();
 
@@ -45,7 +50,8 @@ public:
     /* Configure the virtual interface with parameters from OpenVPN server */
     void configure(const std::string& localIp, int prefixLen,
                    const std::string& gateway,
-                   const std::string& dns1, const std::string& dns2);
+                   const std::string& dns1, const std::string& dns2,
+                   int mtu = 1500);
 
     /* Dynamically update DNS servers without reconfiguring the virtual interface */
     void setDnsServers(const std::string& dns1, const std::string& dns2);
@@ -86,6 +92,10 @@ private:
     int tunFd = -1;
     bool initialized = false;
     std::recursive_mutex lwipMutex;
+    std::unordered_map<int, std::unique_ptr<CallbackCtx>> cbContexts;
+
+    CallbackCtx* registerCallbackCtx(int connId);
+    void unregisterCallbackCtx(int connId);
 
     /* Static callbacks for lwIP (trampoline to instance methods) */
     static err_t netifInitFunc(struct netif* netif);

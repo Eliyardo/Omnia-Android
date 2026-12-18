@@ -81,15 +81,18 @@ fun SettingsScreen(
     val proxyAuthEnabled by viewModel.settings.proxyAuthEnabled.collectAsState(initial = false)
     val proxyUsername by viewModel.settings.proxyUsername.collectAsState(initial = "")
     val proxyPassword by viewModel.settings.proxyPassword.collectAsState(initial = "")
+    val proxyPasswordDecryptError by viewModel.settings.proxyPasswordDecryptError.collectAsState(initial = false)
     val dnsMode by viewModel.settings.dnsMode.collectAsState(initial = AppSettings.DNS_MODE_REMOTE)
     val dnsProvider by viewModel.settings.dnsProvider.collectAsState(initial = AppSettings.DNS_PROVIDER_SERVER)
-    val customDnsPrimary by viewModel.settings.customDnsPrimary.collectAsState(initial = "1.1.1.1")
-    val customDnsSecondary by viewModel.settings.customDnsSecondary.collectAsState(initial = "1.0.0.1")
+    val customDnsProtocol by viewModel.settings.customDnsProtocol.collectAsState(initial = com.eliyardo.omnia.dns.DnsProtocol.UDP.id)
+    val customDnsPrimary by viewModel.settings.customDnsPrimary.collectAsState(initial = "")
+    val customDnsSecondary by viewModel.settings.customDnsSecondary.collectAsState(initial = "")
+    val customDnsBootstrapProtocol by viewModel.settings.customDnsBootstrapProtocol.collectAsState(initial = com.eliyardo.omnia.dns.DnsProtocol.UDP.id)
+    val customDnsBootstrap by viewModel.settings.customDnsBootstrap.collectAsState(initial = "")
     val autoReconnect by viewModel.settings.autoReconnect.collectAsState(initial = true)
     val reconnectDelay by viewModel.settings.reconnectDelaySeconds.collectAsState(initial = 5)
     val allowLan by viewModel.settings.allowLan.collectAsState(initial = false)
     val ipv6Enabled by viewModel.settings.ipv6Enabled.collectAsState(initial = true)
-    val legacyCrypto by viewModel.settings.legacyCrypto.collectAsState(initial = false)
     val blockTrafficOnDrop by viewModel.settings.blockTrafficOnDrop.collectAsState(initial = true)
     val isSplitEnabled by viewModel.settings.splitTunnelEnabled.collectAsState(initial = false)
     val selectedApps by viewModel.settings.splitTunnelApps.collectAsState(initial = emptySet())
@@ -106,14 +109,14 @@ fun SettingsScreen(
     val upstreamProxyPort by viewModel.settings.upstreamProxyPort.collectAsState(initial = 8080)
     val upstreamProxyUsername by viewModel.settings.upstreamProxyUsername.collectAsState(initial = "")
     val upstreamProxyPassword by viewModel.settings.upstreamProxyPassword.collectAsState(initial = "")
+    val upstreamProxyPasswordDecryptError by viewModel.settings.upstreamProxyPasswordDecryptError.collectAsState(initial = false)
     val upstreamProxyAllowCleartext by viewModel.settings.upstreamProxyAllowCleartext.collectAsState(initial = false)
 
     var socks5PortText by remember(socks5Port) { mutableStateOf(socks5Port.toString()) }
     var httpPortText by remember(httpPort) { mutableStateOf(httpPort.toString()) }
     var proxyUserText by remember(proxyUsername) { mutableStateOf(proxyUsername) }
     var proxyPassText by remember(proxyPassword) { mutableStateOf(proxyPassword) }
-    var customPrimaryText by remember(customDnsPrimary) { mutableStateOf(customDnsPrimary) }
-    var customSecondaryText by remember(customDnsSecondary) { mutableStateOf(customDnsSecondary) }
+
     var reconnectDelayText by remember(reconnectDelay) { mutableStateOf(reconnectDelay.toString()) }
 
     var upstreamHostText by remember(upstreamProxyHost) { mutableStateOf(upstreamProxyHost) }
@@ -360,477 +363,120 @@ fun SettingsScreen(
             }
 
             // ================= SECTION 3: PROXY PORTS (PROXY MODE) =================
-            SettingsSectionCard(
-                icon = Icons.AutoMirrored.Filled.AltRoute,
-                title = "Proxy Configuration",
-                subtitle = "Local listening ports for proxy clients"
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    val isPortCollision = socks5PortText.trim().isNotEmpty() && socks5PortText.trim() == httpPortText.trim()
-
-                    OutlinedTextField(
-                        value = socks5PortText,
-                        onValueChange = { v ->
-                            socks5PortText = v
-                            v.toIntOrNull()?.let { port ->
-                                if (port in 1024..65535 && port != httpPort) {
-                                    scope.launch { viewModel.settings.setSocks5Port(port) }
-                                }
-                            }
-                        },
-                        label = { Text("SOCKS5 Port") },
-                        placeholder = { Text("10880") },
-                        isError = isPortCollision,
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp)
-                    )
-
-                    OutlinedTextField(
-                        value = httpPortText,
-                        onValueChange = { v ->
-                            httpPortText = v
-                            v.toIntOrNull()?.let { port ->
-                                if (port in 1024..65535 && port != socks5Port) {
-                                    scope.launch { viewModel.settings.setHttpPort(port) }
-                                }
-                            }
-                        },
-                        label = { Text("HTTP Port") },
-                        placeholder = { Text("10890") },
-                        isError = isPortCollision,
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp)
-                    )
-                }
-
-                if (socks5PortText.trim().isNotEmpty() && socks5PortText.trim() == httpPortText.trim()) {
-                    Text(
-                        text = "SOCKS5 and HTTP ports cannot be the same.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(start = 4.dp)
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TextButton(
-                        onClick = {
-                            socks5PortText = "10880"
-                            httpPortText = "10890"
+            ProxySettingsSection(
+                socks5PortText = socks5PortText,
+                httpPortText = httpPortText,
+                proxyAuthEnabled = proxyAuthEnabled,
+                proxyUserText = proxyUserText,
+                proxyPassText = proxyPassText,
+                proxyPasswordDecryptError = proxyPasswordDecryptError,
+                upstreamProxyEnabled = upstreamProxyEnabled,
+                upstreamHostText = upstreamHostText,
+                upstreamPortText = upstreamPortText,
+                upstreamUserText = upstreamUserText,
+                upstreamPassText = upstreamPassText,
+                upstreamProxyPasswordDecryptError = upstreamProxyPasswordDecryptError,
+                upstreamProxyAllowCleartext = upstreamProxyAllowCleartext,
+                onSocks5PortChange = { v ->
+                    socks5PortText = v
+                    v.toIntOrNull()?.let { port ->
+                        if (port in 1024..65535 && port != httpPort) {
+                            scope.launch { viewModel.settings.setSocks5Port(port) }
+                        }
+                    }
+                },
+                onHttpPortChange = { v ->
+                    httpPortText = v
+                    v.toIntOrNull()?.let { port ->
+                        if (port in 1024..65535 && port != socks5Port) {
+                            scope.launch { viewModel.settings.setHttpPort(port) }
+                        }
+                    }
+                },
+                onResetPorts = {
+                    socks5PortText = "10880"
+                    httpPortText = "10890"
+                    scope.launch {
+                        viewModel.settings.setSocks5Port(10880)
+                        viewModel.settings.setHttpPort(10890)
+                    }
+                },
+                onProxyAuthEnabledChange = { enabled ->
+                    scope.launch {
+                        viewModel.settings.setProxyAuthEnabled(enabled)
+                        if (!enabled && allowLan) {
+                            viewModel.settings.setAllowLan(false)
+                            viewModel.settings.setBindAddress("127.0.0.1")
+                        }
+                    }
+                },
+                onProxyUsernameChange = { v ->
+                    proxyUserText = v
+                    scope.launch { viewModel.settings.setProxyUsername(v) }
+                },
+                onProxyPasswordChange = { v ->
+                    proxyPassText = v
+                    scope.launch { viewModel.settings.setProxyPassword(v) }
+                },
+                onUpstreamEnabledChange = { enabled ->
+                    scope.launch {
+                        viewModel.settings.setUpstreamProxy(
+                            enabled = enabled,
+                            host = upstreamHostText,
+                            port = upstreamPortText.toIntOrNull() ?: 8080,
+                            username = upstreamUserText,
+                            password = upstreamPassText
+                        )
+                    }
+                },
+                onUpstreamHostChange = { v ->
+                    upstreamHostText = v
+                    scope.launch {
+                        viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, host = v)
+                    }
+                },
+                onUpstreamPortChange = { v ->
+                    upstreamPortText = v
+                    v.toIntOrNull()?.let { p ->
+                        if (p in 1..65535) {
                             scope.launch {
-                                viewModel.settings.setSocks5Port(10880)
-                                viewModel.settings.setHttpPort(10890)
+                                viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, port = p)
                             }
-                        },
-                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
-                    ) {
-                        Text("Reset to Default (10880 / 10890)", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                },
+                onUpstreamUserChange = { v ->
+                    upstreamUserText = v
+                    scope.launch {
+                        viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, username = v)
+                    }
+                },
+                onUpstreamPassChange = { v ->
+                    upstreamPassText = v
+                    scope.launch {
+                        viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, password = v)
+                    }
+                },
+                onUpstreamCleartextChange = { allowed ->
+                    scope.launch {
+                        viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, allowCleartext = allowed)
                     }
                 }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                // Proxy Authentication
-                Column(
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Require Proxy Authentication",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Require username & password to use the proxy",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = proxyAuthEnabled,
-                            onCheckedChange = { enabled ->
-                                scope.launch {
-                                    viewModel.settings.setProxyAuthEnabled(enabled)
-                                    if (!enabled && allowLan) {
-                                        viewModel.settings.setAllowLan(false)
-                                        viewModel.settings.setBindAddress("127.0.0.1")
-                                    }
-                                }
-                            }
-                        )
-                    }
-
-                    AnimatedVisibility(
-                        visible = proxyAuthEnabled,
-                        enter = fadeIn(animationSpec = tween(120)) + expandVertically(
-                            animationSpec = tween(180, easing = FastOutSlowInEasing),
-                            expandFrom = Alignment.Top
-                        ),
-                        exit = fadeOut(animationSpec = tween(80)) + shrinkVertically(
-                            animationSpec = tween(180, easing = FastOutSlowInEasing),
-                            shrinkTowards = Alignment.Top
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clipToBounds()
-                                .padding(top = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = proxyUserText,
-                                onValueChange = { v ->
-                                    proxyUserText = v
-                                    scope.launch {
-                                        viewModel.settings.setProxyUsername(v)
-                                    }
-                                },
-                                label = { Text("Proxy Username") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-
-                            OutlinedTextField(
-                                value = proxyPassText,
-                                onValueChange = { v ->
-                                    proxyPassText = v
-                                    scope.launch {
-                                        viewModel.settings.setProxyPassword(v)
-                                    }
-                                },
-                                label = { Text("Proxy Password") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-
-                            if (proxyUserText.isBlank() || proxyPassText.isBlank()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(top = 2.dp, start = 4.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.Info,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = "Enter both username and password to enforce authentication.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                }
-                            } else {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(top = 2.dp, start = 4.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.CheckCircle,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = "Proxy authentication is active and enforced.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                // Upstream HTTP Proxy
-                Column(
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Upstream HTTP Proxy",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Route VPN tunnel connection through an upstream HTTP proxy",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = upstreamProxyEnabled,
-                            onCheckedChange = { enabled ->
-                                scope.launch {
-                                    viewModel.settings.setUpstreamProxy(
-                                        enabled = enabled,
-                                        host = upstreamHostText,
-                                        port = upstreamPortText.toIntOrNull() ?: 8080,
-                                        username = upstreamUserText,
-                                        password = upstreamPassText
-                                    )
-                                }
-                            }
-                        )
-                    }
-
-                    AnimatedVisibility(
-                        visible = upstreamProxyEnabled,
-                        enter = fadeIn(animationSpec = tween(120)) + expandVertically(
-                            animationSpec = tween(180, easing = FastOutSlowInEasing),
-                            expandFrom = Alignment.Top
-                        ),
-                        exit = fadeOut(animationSpec = tween(80)) + shrinkVertically(
-                            animationSpec = tween(180, easing = FastOutSlowInEasing),
-                            shrinkTowards = Alignment.Top
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clipToBounds()
-                                .padding(top = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedTextField(
-                                    value = upstreamHostText,
-                                    onValueChange = { v ->
-                                        upstreamHostText = v
-                                        scope.launch {
-                                            viewModel.settings.setUpstreamProxy(
-                                                enabled = upstreamProxyEnabled,
-                                                host = v
-                                            )
-                                        }
-                                    },
-                                    label = { Text("Proxy Host / IP") },
-                                    placeholder = { Text("192.168.1.100") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(2f),
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-
-                                OutlinedTextField(
-                                    value = upstreamPortText,
-                                    onValueChange = { v ->
-                                        upstreamPortText = v
-                                        v.toIntOrNull()?.let { p ->
-                                            if (p in 1..65535) {
-                                                scope.launch {
-                                                    viewModel.settings.setUpstreamProxy(
-                                                        enabled = upstreamProxyEnabled,
-                                                        port = p
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    },
-                                    label = { Text("Port") },
-                                    placeholder = { Text("8080") },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                            }
-
-                            OutlinedTextField(
-                                value = upstreamUserText,
-                                onValueChange = { v ->
-                                    upstreamUserText = v
-                                    scope.launch {
-                                        viewModel.settings.setUpstreamProxy(
-                                            enabled = upstreamProxyEnabled,
-                                            username = v
-                                        )
-                                    }
-                                },
-                                label = { Text("Username (Optional)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-
-                            OutlinedTextField(
-                                value = upstreamPassText,
-                                onValueChange = { v ->
-                                    upstreamPassText = v
-                                    scope.launch {
-                                        viewModel.settings.setUpstreamProxy(
-                                            enabled = upstreamProxyEnabled,
-                                            password = v
-                                        )
-                                    }
-                                },
-                                label = { Text("Password (Optional)") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Allow Cleartext Authentication",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = "Permits HTTP Basic authentication headers",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Switch(
-                                    checked = upstreamProxyAllowCleartext,
-                                    onCheckedChange = { allowed ->
-                                        scope.launch {
-                                            viewModel.settings.setUpstreamProxy(
-                                                enabled = upstreamProxyEnabled,
-                                                allowCleartext = allowed
-                                            )
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            )
 
             // ================= SECTION 4: DNS CONFIGURATION =================
-            SettingsSectionCard(
-                icon = Icons.Default.Dns,
-                title = "DNS Resolvers",
-                subtitle = "Select DNS resolver used inside the tunnel"
-            ) {
-                // Clean DNS options list with server pushed on top
-                val dnsOptions = listOf(
-                    Triple(AppSettings.DNS_PROVIDER_SERVER, "Server Pushed (Default)", "Uses DNS provided by OpenVPN server config"),
-                    Triple(AppSettings.DNS_PROVIDER_CLOUDFLARE, "Cloudflare DNS", "1.1.1.1 · 1.0.0.1"),
-                    Triple(AppSettings.DNS_PROVIDER_GOOGLE, "Google Public DNS", "8.8.8.8 · 8.8.4.4"),
-                    Triple(AppSettings.DNS_PROVIDER_QUAD9, "Quad9 DNS", "9.9.9.9 · 149.112.112.112"),
-                    Triple(AppSettings.DNS_PROVIDER_ADGUARD, "AdGuard DNS", "94.140.14.14 · 94.140.15.15"),
-                    Triple(AppSettings.DNS_PROVIDER_CUSTOM, "Custom DNS", "Specify primary & secondary IP")
-                )
-
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    dnsOptions.forEach { (id, title, ips) ->
-                        val selected = dnsProvider == id
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    scope.launch { viewModel.settings.setDnsProvider(id) }
-                                },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent,
-                            border = if (selected) androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = selected,
-                                    onClick = { scope.launch { viewModel.settings.setDnsProvider(id) } },
-                                    colors = RadioButtonDefaults.colors(
-                                        selectedColor = MaterialTheme.colorScheme.onSurface
-                                    )
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Column {
-                                    Text(
-                                        text = title,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = ips,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (dnsProvider == AppSettings.DNS_PROVIDER_CUSTOM) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = customPrimaryText,
-                                onValueChange = { v ->
-                                    customPrimaryText = v
-                                    scope.launch { viewModel.settings.setCustomDns(v, customSecondaryText) }
-                                },
-                                label = { Text("Primary DNS") },
-                                placeholder = { Text("1.1.1.1") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-
-                            OutlinedTextField(
-                                value = customSecondaryText,
-                                onValueChange = { v ->
-                                    customSecondaryText = v
-                                    scope.launch { viewModel.settings.setCustomDns(customPrimaryText, v) }
-                                },
-                                label = { Text("Secondary DNS") },
-                                placeholder = { Text("1.0.0.1") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                        }
-                    }
-                }
-            }
+            SettingsDnsSection(
+                dnsProvider = dnsProvider,
+                customDnsProtocol = customDnsProtocol,
+                customDnsPrimary = customDnsPrimary,
+                customDnsSecondary = customDnsSecondary,
+                customDnsBootstrapProtocol = customDnsBootstrapProtocol,
+                customDnsBootstrap = customDnsBootstrap,
+                onProviderChange = { id -> scope.launch { viewModel.settings.setDnsProvider(id) } },
+                onProtocolChange = { proto -> scope.launch { viewModel.settings.setCustomDnsProtocol(proto) } },
+                onEndpointsChange = { prim, sec -> scope.launch { viewModel.settings.setCustomDns(prim, sec) } },
+                onBootstrapChange = { proto, ep -> scope.launch { viewModel.settings.setCustomDnsBootstrap(proto, ep) } }
+            )
 
             // ================= SECTION 5: NETWORK & SHARING =================
             SettingsSectionCard(
@@ -924,370 +570,31 @@ fun SettingsScreen(
             }
 
             // ================= SECTION 6: OPENVPN COMPATIBILITY & PROTOCOL =================
-            SettingsSectionCard(
-                icon = Icons.Default.VpnKey,
-                title = "OpenVPN Core & Protocol",
-                subtitle = "Transport protocol, timeouts, security levels & MDM"
-            ) {
-                // 1. Protocol Override
-                Text(
-                    text = "VPN Protocol Override",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "Select transport protocol or let engine adapt automatically",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                val protoOptions = listOf(
-                    Triple(AppSettings.PROTO_ADAPTIVE, "Adaptive (Default)", "Tries UDP first, seamlessly falls back to TCP"),
-                    Triple(AppSettings.PROTO_DEFAULT, "Config Default", "Strictly uses the protocol declared in the .ovpn profile"),
-                    Triple(AppSettings.PROTO_UDP, "Force UDP", "Fastest speed and lowest latency"),
-                    Triple(AppSettings.PROTO_TCP, "Force TCP", "Bypasses restrictive network firewalls")
-                )
-
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    protoOptions.forEach { (proto, title, desc) ->
-                        val selected = vpnProtocolOverride == proto
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    scope.launch { viewModel.settings.setVpnProtocolOverride(proto) }
-                                },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent,
-                            border = if (selected) androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = selected,
-                                    onClick = { scope.launch { viewModel.settings.setVpnProtocolOverride(proto) } },
-                                    colors = RadioButtonDefaults.colors(
-                                        selectedColor = MaterialTheme.colorScheme.onSurface
-                                    )
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Column {
-                                    Text(
-                                        text = title,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = desc,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
+            ProtocolSettingsSection(
+                vpnProtocolOverride = vpnProtocolOverride,
+                connectionTimeout = connectionTimeout,
+                securityLevel = securityLevel,
+                enforceTls13 = enforceTls13,
+                autoReconnect = autoReconnect,
+                reconnectDelayText = reconnectDelayText,
+                blockTrafficOnDrop = blockTrafficOnDrop,
+                confirmOnDisconnect = confirmOnDisconnect,
+                onProtocolOverrideChange = { proto -> scope.launch { viewModel.settings.setVpnProtocolOverride(proto) } },
+                onConnectionTimeoutChange = { sec -> scope.launch { viewModel.settings.setConnectionTimeout(sec) } },
+                onSecurityLevelChange = { level -> scope.launch { viewModel.settings.setSecurityLevel(level) } },
+                onEnforceTls13Change = { enabled -> scope.launch { viewModel.settings.setEnforceTls13(enabled) } },
+                onAutoReconnectChange = { enabled -> scope.launch { viewModel.settings.setAutoReconnect(enabled) } },
+                onReconnectDelayChange = { v ->
+                    reconnectDelayText = v
+                    v.toIntOrNull()?.let { delay ->
+                        if (delay in 1..120) {
+                            scope.launch { viewModel.settings.setReconnectDelay(delay) }
                         }
                     }
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                // 2. Connection Timeout & Continuous Retry
-                Text(
-                    text = "Connection Timeout",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "Maximum time to establish connection before timing out",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                val timeoutOptions = listOf(
-                    Triple(
-                        AppSettings.TIMEOUT_10S,
-                        "10 Seconds",
-                        "Fail fast on unreachable or offline server endpoints"
-                    ),
-                    Triple(
-                        AppSettings.TIMEOUT_30S,
-                        "30 Seconds",
-                        "Balanced timeout for mobile cellular networks"
-                    ),
-                    Triple(
-                        AppSettings.TIMEOUT_1M,
-                        "1 Minute (Default)",
-                        "Recommended standard OpenVPN handshake timeout"
-                    ),
-                    Triple(
-                        AppSettings.TIMEOUT_2M,
-                        "2 Minutes",
-                        "Extended timeout for slow, congested, or high-latency links"
-                    ),
-                    Triple(
-                        AppSettings.TIMEOUT_CONTINUOUS,
-                        "Continuous Retry",
-                        "Never time out; keep attempting to connect indefinitely"
-                    )
-                )
-
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    timeoutOptions.forEach { (sec, title, desc) ->
-                        val selected = connectionTimeout == sec
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    scope.launch { viewModel.settings.setConnectionTimeout(sec) }
-                                },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent,
-                            border = if (selected) androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = selected,
-                                    onClick = { scope.launch { viewModel.settings.setConnectionTimeout(sec) } },
-                                    colors = RadioButtonDefaults.colors(
-                                        selectedColor = MaterialTheme.colorScheme.onSurface
-                                    )
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Column {
-                                    Text(
-                                        text = title,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = desc,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                // 3. Cryptographic Security Level (3-Tier)
-                Text(
-                    text = "Cryptographic Security Level",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "Controls cipher strength and legacy algorithm acceptance",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                val secLevels = listOf(
-                    Triple(
-                        AppSettings.SECURITY_LEVEL_PREFERRED,
-                        "Preferred (Default)",
-                        "Modern ciphers only (AES-GCM, ChaCha20-Poly1305). Enforces strong cryptography and strict verification."
-                    ),
-                    Triple(
-                        AppSettings.SECURITY_LEVEL_LEGACY,
-                        "Legacy",
-                        "Allows AES-CBC, BF-CBC, and older cert profiles for compatibility with legacy OpenVPN servers."
-                    ),
-                    Triple(
-                        AppSettings.SECURITY_LEVEL_INSECURE,
-                        "Insecure",
-                        "Accepts deprecated TLS certificates and weak cipher suites. Not recommended."
-                    )
-                )
-
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    secLevels.forEach { (level, title, desc) ->
-                        val selected = securityLevel == level
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    scope.launch { viewModel.settings.setSecurityLevel(level) }
-                                },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent,
-                            border = if (selected) androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = selected,
-                                    onClick = { scope.launch { viewModel.settings.setSecurityLevel(level) } },
-                                    colors = RadioButtonDefaults.colors(
-                                        selectedColor = MaterialTheme.colorScheme.onSurface
-                                    )
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Column {
-                                    Text(
-                                        text = title,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = desc,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                // 4. Enforce TLS 1.3
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Enforce TLS 1.3",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Require TLS 1.3 for handshake. Connection will fail if server does not support TLS 1.3.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = enforceTls13,
-                        onCheckedChange = { enabled ->
-                            scope.launch { viewModel.settings.setEnforceTls13(enabled) }
-                        }
-                    )
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                // 5. Auto-Reconnect
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Auto-Reconnect",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Automatically reconnect if the connection drops unexpectedly",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = autoReconnect,
-                        onCheckedChange = { enabled ->
-                            scope.launch { viewModel.settings.setAutoReconnect(enabled) }
-                        }
-                    )
-                }
-
-                if (autoReconnect) {
-                    OutlinedTextField(
-                        value = reconnectDelayText,
-                        onValueChange = { v ->
-                            reconnectDelayText = v
-                            v.toIntOrNull()?.let { delay ->
-                                if (delay in 1..120) {
-                                    scope.launch { viewModel.settings.setReconnectDelay(delay) }
-                                }
-                            }
-                        },
-                        label = { Text("Reconnect Delay (seconds)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp)
-                    )
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                // 6. Kill Switch
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Block Traffic on Drop (Kill Switch)",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Keeps virtual network active when VPN disconnects unexpectedly to prevent unencrypted traffic leaks",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = blockTrafficOnDrop,
-                        onCheckedChange = { enabled ->
-                            scope.launch { viewModel.settings.setBlockTrafficOnDrop(enabled) }
-                        }
-                    )
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                // 7. Confirm on Disconnect
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Confirm on Disconnect",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Show confirmation dialog before terminating active connection",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = confirmOnDisconnect,
-                        onCheckedChange = { enabled ->
-                            scope.launch { viewModel.settings.setConfirmOnDisconnect(enabled) }
-                        }
-                    )
-                }
-            }
+                },
+                onBlockTrafficOnDropChange = { enabled -> scope.launch { viewModel.settings.setBlockTrafficOnDrop(enabled) } },
+                onConfirmOnDisconnectChange = { enabled -> scope.launch { viewModel.settings.setConfirmOnDisconnect(enabled) } }
+            )
 
             // ================= SECTION 7: ABOUT =================
             Card(

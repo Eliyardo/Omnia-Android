@@ -61,7 +61,7 @@
 
 /* --- DNS settings --- */
 #define LWIP_DNS                    1
-#define DNS_TABLE_SIZE              8
+#define DNS_TABLE_SIZE              32
 #define DNS_MAX_NAME_LENGTH         256
 #define DNS_MAX_SERVERS             4
 #define DNS_MAX_RETRIES             4

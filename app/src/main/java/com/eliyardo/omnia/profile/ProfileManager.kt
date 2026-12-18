@@ -28,6 +28,7 @@ class ProfileManager(private val context: Context) {
         private const val ACTIVE_PROFILE_FILE = "active_profile_id"
         private const val MAX_PROFILE_BYTES = 1024 * 1024 // 1 MB cap to prevent OOM
         private val AUTH_USER_PASS_TAG_REGEX = "(?i)</?auth-user-pass>".toRegex()
+        private val VALID_HOST_REGEX = Regex("^[a-zA-Z0-9._:\\[\\]-]+$")
 
         @Volatile
         private var instance: ProfileManager? = null
@@ -46,13 +47,20 @@ class ProfileManager(private val context: Context) {
             username: String?,
             password: String?
         ): String {
-            // Sanitize all inputs against CRLF, spaces/arguments, and XML-style block directive injection
+            // Sanitize CRLF and whitespace; reject invalid hosts or inline block tags instead of silently mutating credentials
             val safeHost = host.trim().replace("\r", "").replace("\n", "").split(Regex("\\s+")).firstOrNull() ?: ""
+            if (safeHost.isNotBlank() && !VALID_HOST_REGEX.matches(safeHost)) {
+                throw IllegalArgumentException("Invalid server hostname or IP address")
+            }
             val safeProto = proto.trim().replace("\r", "").replace("\n", "").lowercase()
             val safeUsername = username?.trim()?.replace("\r", "")?.replace("\n", "")
-                ?.replace(AUTH_USER_PASS_TAG_REGEX, "")
             val safePassword = password?.replace("\r", "")?.replace("\n", "")
-                ?.replace(AUTH_USER_PASS_TAG_REGEX, "")
+            if (safeUsername != null && AUTH_USER_PASS_TAG_REGEX.containsMatchIn(safeUsername)) {
+                throw IllegalArgumentException("Username cannot contain inline <auth-user-pass> tags")
+            }
+            if (safePassword != null && AUTH_USER_PASS_TAG_REGEX.containsMatchIn(safePassword)) {
+                throw IllegalArgumentException("Password cannot contain inline <auth-user-pass> tags")
+            }
 
             val lines = original.lines()
             var remoteUpdated = false
@@ -185,20 +193,7 @@ class ProfileManager(private val context: Context) {
                     val name = metaLines.getOrNull(0) ?: "Unknown"
                     val importedAt = metaLines.getOrNull(1)?.toLongOrNull() ?: 0L
 
-                    var content = readEncryptedProfile(id)
-                    if (content == null) {
-                        // Check if plaintext migration is possible (e.g. from v1.0.0 unencrypted file)
-                        val rawText = try { contentFile.readText() } catch (_: Exception) { "" }
-                        if (rawText.contains("client") || rawText.contains("remote ") || rawText.contains("dev tun")) {
-                            try {
-                                writeEncryptedProfile(id, rawText)
-                                content = rawText
-                                Log.i(TAG, "Successfully migrated plaintext profile $id to encrypted storage")
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Failed migrating plaintext profile $id", e)
-                            }
-                        }
-                    }
+                    val content = readEncryptedProfile(id)
 
                     if (content != null) {
                         val result = parser.parse(content, name)
@@ -500,7 +495,12 @@ class ProfileManager(private val context: Context) {
     ): Boolean = mutex.withLock {
         withContext(Dispatchers.IO) {
             val oldContent = readEncryptedProfile(id) ?: return@withContext false
-            val newContent = updateRawContent(oldContent, host, port, proto, username, password)
+            val newContent = try {
+                updateRawContent(oldContent, host, port, proto, username, password)
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "Rejected invalid profile update: ${e.message}")
+                return@withContext false
+            }
 
             val parseResult = parser.parse(newContent, newName)
             val profile = parseResult.profile ?: run {

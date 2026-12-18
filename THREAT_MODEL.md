@@ -141,3 +141,5 @@ Omnia-Android provides two independent networking modes:
    - The user-selectable "Insecure" security level intentionally allows legacy cryptographic algorithms for compatibility with legacy servers. The default level is "Preferred" (AEAD-only, strict certificates).
 3. **Rooted Devices**:
    - On rooted devices, root users can inspect memory or bypass OS sandboxing boundaries. Android Keystore keys with hardware backing (TEE / StrongBox) mitigate key extraction even on compromised devices where hardware security modules are supported.
+4. **Network Security Config Scope**:
+   - `network_security_config.xml` (`cleartextTrafficPermitted="false"`) applies to Android/Java networking APIs. OpenVPN 3 Core uses native C++ POSIX sockets via Asio/OpenSSL, so the user-controlled `upstreamProxyAllowCleartext` option operates inside native code when explicitly enabled.

@@ -220,6 +220,54 @@ int TunnelCallbacks::establishVpn(const std::string& ip, int prefix,
     return (int)fd;
 }
 
+void TunnelCallbacks::serverDnsPushed(const std::vector<std::string>& dns) {
+    JNIEnv* env = getEnv();
+    if (!env || !engineObj || !onServerDnsPushed) return;
+
+    jclass strCls = env->FindClass("java/lang/String");
+    if (!strCls) return;
+    jobjectArray jdns = env->NewObjectArray((jsize)dns.size(), strCls, nullptr);
+    for (size_t i = 0; i < dns.size(); ++i) {
+        jstring s = env->NewStringUTF(dns[i].c_str());
+        env->SetObjectArrayElement(jdns, (jsize)i, s);
+        env->DeleteLocalRef(s);
+    }
+    env->CallVoidMethod(engineObj, onServerDnsPushed, jdns);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(jdns);
+    env->DeleteLocalRef(strCls);
+}
+
+std::vector<uint8_t> TunnelCallbacks::tunDnsQuery(const uint8_t* query, int length) {
+    std::vector<uint8_t> result;
+    if (!query || length <= 0) return result;
+    JNIEnv* env = getEnv();
+    if (!env || !engineObj || !onTunDnsQuery) return result;
+
+    jbyteArray jquery = env->NewByteArray(length);
+    if (!jquery) return result;
+    env->SetByteArrayRegion(jquery, 0, length, reinterpret_cast<const jbyte*>(query));
+
+    jbyteArray jresp = static_cast<jbyteArray>(env->CallObjectMethod(engineObj, onTunDnsQuery, jquery));
+    env->DeleteLocalRef(jquery);
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return result;
+    }
+    if (jresp) {
+        jsize rlen = env->GetArrayLength(jresp);
+        if (rlen > 0 && rlen <= 65535) {
+            result.resize((size_t)rlen);
+            env->GetByteArrayRegion(jresp, 0, rlen, reinterpret_cast<jbyte*>(result.data()));
+        }
+        env->DeleteLocalRef(jresp);
+    }
+    return result;
+}
+
 /* ============================================================
  * TunnelEngine implementation
  * ============================================================ */
@@ -249,6 +297,8 @@ bool TunnelEngine::initialize(JNIEnv* env, jobject engineObj) {
     callbacks.onLog = env->GetMethodID(cls, "onLog", "(ILjava/lang/String;)V");
     callbacks.onProtectSocket = env->GetMethodID(cls, "onProtectSocket", "(I)Z");
     callbacks.onEstablishVpn = env->GetMethodID(cls, "onEstablishVpn", "(Ljava/lang/String;ILjava/lang/String;II[Ljava/lang/String;[Ljava/lang/String;ZZ[Ljava/lang/String;)I");
+    callbacks.onServerDnsPushed = env->GetMethodID(cls, "onServerDnsPushed", "([Ljava/lang/String;)V");
+    callbacks.onTunDnsQuery = env->GetMethodID(cls, "onTunDnsQuery", "([B)[B");
 
     if (env->ExceptionCheck()) {
         LOGE("Exception occurred while resolving TunnelEngine methods");
@@ -266,7 +316,8 @@ int TunnelEngine::connect(const std::string& profile, const std::string& usernam
                           bool ipv6Enabled, bool bypassLanTun,
                           const std::string& upstreamProxyHost, int upstreamProxyPort,
                           const std::string& upstreamProxyUser, const std::string& upstreamProxyPass,
-                          bool upstreamProxyAllowCleartext) {
+                          bool upstreamProxyAllowCleartext,
+                          bool interceptDns) {
     if (running.load()) {
         disconnect();
     }
@@ -287,6 +338,7 @@ int TunnelEngine::connect(const std::string& profile, const std::string& usernam
     callbacks.log(3, "Starting OpenVPN connection...");
 
     running.store(true);
+    interceptDnsEnabled.store(interceptDns);
 
     int clientFd = -1;
 
@@ -468,33 +520,254 @@ void TunnelEngine::runOpenVpn(const std::string& profile, const std::string& use
 }
 
 void TunnelEngine::setCustomDns(const std::string& dns1, const std::string& dns2) {
-    customDns1 = dns1;
-    customDns2 = dns2;
+    std::string d1, d2;
+    {
+        std::lock_guard<std::mutex> lock(dnsMutex);
+        customDns1 = dns1;
+        customDns2 = dns2;
+        d1 = !customDns1.empty() ? customDns1 : (lastPushedDns.size() > 0 ? lastPushedDns[0] : "1.1.1.1");
+        d2 = !customDns2.empty() ? customDns2 : (lastPushedDns.size() > 1 ? lastPushedDns[1] : "8.8.8.8");
+    }
 
     if (g_lwipTunnel) {
-        std::string d1 = !customDns1.empty() ? customDns1 : (lastPushedDns.size() > 0 ? lastPushedDns[0] : "1.1.1.1");
-        std::string d2 = !customDns2.empty() ? customDns2 : (lastPushedDns.size() > 1 ? lastPushedDns[1] : "8.8.8.8");
         g_lwipTunnel->setDnsServers(d1, d2);
         callbacks.log(3, "DNS configuration updated live: DNS1=%s, DNS2=%s", d1.c_str(), d2.c_str());
     }
 }
 
 void TunnelEngine::onTunnelEstablished(const std::string& ip, int prefix, const std::string& gw,
-                                      const std::vector<std::string>& dns) {
-    lastPushedDns = dns;
+                                      const std::vector<std::string>& dns, int mtu) {
     std::string actualIp = ip.empty() ? "10.8.0.2" : ip;
     std::string actualGw = gw.empty() ? "10.8.0.1" : gw;
     int actualPrefix = (prefix <= 0 || prefix > 32) ? 24 : prefix;
+    int actualMtu = (mtu >= 576 && mtu <= 1500) ? mtu : 1500;
 
-    std::string dns1 = !customDns1.empty() ? customDns1 : (dns.size() > 0 ? dns[0] : "1.1.1.1");
-    std::string dns2 = !customDns2.empty() ? customDns2 : (dns.size() > 1 ? dns[1] : "8.8.8.8");
-
-    if (g_lwipTunnel) {
-        g_lwipTunnel->configure(actualIp, actualPrefix, actualGw, dns1, dns2);
+    std::string dns1, dns2;
+    {
+        std::lock_guard<std::mutex> lock(dnsMutex);
+        lastPushedDns = dns;
+        dns1 = !customDns1.empty() ? customDns1 : (dns.size() > 0 ? dns[0] : "1.1.1.1");
+        dns2 = !customDns2.empty() ? customDns2 : (dns.size() > 1 ? dns[1] : "8.8.8.8");
     }
 
-    callbacks.log(3, "Tunnel interface configured: IP=%s/%d GW=%s DNS=%s,%s",
-                  actualIp.c_str(), actualPrefix, actualGw.c_str(), dns1.c_str(), dns2.c_str());
+    if (g_lwipTunnel) {
+        g_lwipTunnel->configure(actualIp, actualPrefix, actualGw, dns1, dns2, actualMtu);
+    }
+
+    callbacks.serverDnsPushed(dns);
+
+    callbacks.log(3, "Tunnel interface configured: IP=%s/%d GW=%s MTU=%d DNS=%s,%s",
+                  actualIp.c_str(), actualPrefix, actualGw.c_str(), actualMtu, dns1.c_str(), dns2.c_str());
+}
+
+namespace {
+    constexpr uint8_t kTunDnsInterceptIp[4] = {198, 18, 0, 53};
+    constexpr uint16_t kDnsPort = 53;
+    constexpr int kMaxConcurrentTunDnsQueries = 16;
+
+    uint16_t computeIpv4Checksum(const uint8_t* hdr, size_t len) {
+        uint32_t sum = 0;
+        for (size_t i = 0; i + 1 < len; i += 2) {
+            sum += (static_cast<uint32_t>(hdr[i]) << 8) | hdr[i + 1];
+        }
+        if (len & 1) {
+            sum += static_cast<uint32_t>(hdr[len - 1]) << 8;
+        }
+        while (sum >> 16) {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        return static_cast<uint16_t>(~sum);
+    }
+
+    bool isInterceptedDnsPacket(const uint8_t* pkt, ssize_t len, size_t& payloadOffset, size_t& payloadLen) {
+        if (len < 28) return false;
+        uint8_t version = pkt[0] >> 4;
+        if (version != 4) return false;
+        size_t ihl = (pkt[0] & 0x0F) * 4;
+        if (ihl < 20 || len < static_cast<ssize_t>(ihl + 8)) return false;
+        if (pkt[9] != 17) return false; // UDP
+        if (memcmp(pkt + 16, kTunDnsInterceptIp, 4) != 0) return false;
+        uint16_t dstPort = (static_cast<uint16_t>(pkt[ihl + 2]) << 8) | pkt[ihl + 3];
+        if (dstPort != kDnsPort) return false;
+        uint16_t udpLen = (static_cast<uint16_t>(pkt[ihl + 4]) << 8) | pkt[ihl + 5];
+        if (udpLen < 8 || static_cast<ssize_t>(ihl + udpLen) > len) return false;
+        payloadOffset = ihl + 8;
+        payloadLen = udpLen - 8;
+        return payloadLen >= 12;
+    }
+
+    std::vector<uint8_t> buildIpv4UdpReply(const std::vector<uint8_t>& reqPkt,
+                                           const std::vector<uint8_t>& dnsResp) {
+        size_t ihl = 20;
+        uint16_t reqIhl = (reqPkt[0] & 0x0F) * 4;
+        uint16_t srcPort = (static_cast<uint16_t>(reqPkt[reqIhl]) << 8) | reqPkt[reqIhl + 1];
+        uint16_t dstPort = (static_cast<uint16_t>(reqPkt[reqIhl + 2]) << 8) | reqPkt[reqIhl + 3];
+        size_t udpLen = 8 + dnsResp.size();
+        size_t totalLen = ihl + udpLen;
+        if (totalLen > 65535) return {};
+
+        std::vector<uint8_t> out(totalLen, 0);
+        // IPv4 header
+        out[0] = 0x45; // v4, IHL=5 (20 bytes)
+        out[1] = 0x00;
+        out[2] = static_cast<uint8_t>((totalLen >> 8) & 0xFF);
+        out[3] = static_cast<uint8_t>(totalLen & 0xFF);
+        out[4] = 0; out[5] = 0; // Identification
+        out[6] = 0; out[7] = 0; // Flags/Fragment
+        out[8] = 64;            // TTL
+        out[9] = 17;            // Protocol: UDP
+        out[10] = 0; out[11] = 0; // Checksum placeholder
+        memcpy(out.data() + 12, reqPkt.data() + 16, 4); // Src = original dst
+        memcpy(out.data() + 16, reqPkt.data() + 12, 4); // Dst = original src
+        uint16_t ipSum = computeIpv4Checksum(out.data(), ihl);
+        out[10] = static_cast<uint8_t>((ipSum >> 8) & 0xFF);
+        out[11] = static_cast<uint8_t>(ipSum & 0xFF);
+
+        // UDP header (checksum 0 is valid in IPv4)
+        out[20] = static_cast<uint8_t>((dstPort >> 8) & 0xFF);
+        out[21] = static_cast<uint8_t>(dstPort & 0xFF);
+        out[22] = static_cast<uint8_t>((srcPort >> 8) & 0xFF);
+        out[23] = static_cast<uint8_t>(srcPort & 0xFF);
+        out[24] = static_cast<uint8_t>((udpLen >> 8) & 0xFF);
+        out[25] = static_cast<uint8_t>(udpLen & 0xFF);
+        out[26] = 0; out[27] = 0;
+
+        memcpy(out.data() + 28, dnsResp.data(), dnsResp.size());
+        return out;
+    }
+}
+
+int TunnelEngine::wrapTunFdForDnsIntercept(int realTunFd) {
+    if (realTunFd < 0) return -1;
+    stopDnsShim();
+
+    std::lock_guard<std::mutex> lock(dnsShimMutex);
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, dnsShimFd) < 0) {
+        LOGE("Failed to create DNS shim socketpair: %s", strerror(errno));
+        return realTunFd;
+    }
+
+    int bufSize = 512 * 1024;
+    setsockopt(dnsShimFd[0], SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
+    setsockopt(dnsShimFd[0], SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
+    setsockopt(dnsShimFd[1], SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
+    setsockopt(dnsShimFd[1], SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
+
+    tunRealFd = realTunFd;
+    dnsShimRunning.store(true);
+    int dupCoreFd = dup(dnsShimFd[0]);
+    int shimSideFd = dnsShimFd[1];
+    dnsShimThread = std::thread(&TunnelEngine::dnsShimLoop, this, realTunFd, shimSideFd);
+    LOGI("TUN DNS interception shim started (realFd=%d, coreFd=%d)", realTunFd, dupCoreFd);
+    return dupCoreFd;
+}
+
+void TunnelEngine::stopDnsShim() {
+    dnsShimRunning.store(false);
+    int fd0 = -1, fd1 = -1;
+    std::thread threadToJoin;
+    {
+        std::lock_guard<std::mutex> lock(dnsShimMutex);
+        fd0 = dnsShimFd[0];
+        fd1 = dnsShimFd[1];
+        if (fd0 >= 0) shutdown(fd0, SHUT_RDWR);
+        if (fd1 >= 0) shutdown(fd1, SHUT_RDWR);
+        if (dnsShimThread.joinable() && dnsShimThread.get_id() != std::this_thread::get_id()) {
+            threadToJoin = std::move(dnsShimThread);
+        }
+        tunRealFd = -1;
+    }
+    if (threadToJoin.joinable()) {
+        try { threadToJoin.join(); } catch (...) {}
+    }
+    /* Wait for any in-flight detached DNS query workers to finish before freeing TunnelEngine */
+    for (int i = 0; i < 120 && dnsShimQueriesInFlight.load() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::lock_guard<std::mutex> lock(dnsShimMutex);
+    if (dnsShimFd[0] >= 0) { close(dnsShimFd[0]); dnsShimFd[0] = -1; }
+    if (dnsShimFd[1] >= 0) { close(dnsShimFd[1]); dnsShimFd[1] = -1; }
+}
+
+void TunnelEngine::handleInterceptedDnsPacket(const std::vector<uint8_t>& packet, int realFd) {
+    size_t payloadOffset = 0;
+    size_t payloadLen = 0;
+    if (!isInterceptedDnsPacket(packet.data(), static_cast<ssize_t>(packet.size()), payloadOffset, payloadLen)) {
+        return;
+    }
+    auto resp = callbacks.tunDnsQuery(packet.data() + payloadOffset, static_cast<int>(payloadLen));
+    if (resp.empty() || !dnsShimRunning.load()) return;
+
+    auto replyPkt = buildIpv4UdpReply(packet, resp);
+    if (replyPkt.empty() || !dnsShimRunning.load()) return;
+
+    std::lock_guard<std::mutex> wlock(tunWriteMutex);
+    if (dnsShimRunning.load() && tunRealFd == realFd) {
+        (void)write(realFd, replyPkt.data(), replyPkt.size());
+    }
+}
+
+void TunnelEngine::dnsShimLoop(int realFd, int shimFd) {
+    pthread_setname_np(pthread_self(), "ovpn-dns-shim");
+    std::vector<uint8_t> buf(65536);
+    struct pollfd pfds[2];
+    pfds[0].fd = realFd;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = shimFd;
+    pfds[1].events = POLLIN;
+
+    while (dnsShimRunning.load() && running.load()) {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        int ret = poll(pfds, 2, 50);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ret == 0) continue;
+
+        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
+            if (pfds[0].revents & (POLLERR | POLLHUP)) {
+                break;
+            }
+            ssize_t n = read(realFd, buf.data(), buf.size());
+            if (n > 0) {
+                size_t payloadOff = 0, payloadLen = 0;
+                if (isInterceptedDnsPacket(buf.data(), n, payloadOff, payloadLen)) {
+                    int inflight = dnsShimQueriesInFlight.fetch_add(1);
+                    if (inflight < kMaxConcurrentTunDnsQueries) {
+                        std::vector<uint8_t> pktCopy(buf.begin(), buf.begin() + n);
+                        std::thread([this, pktCopy = std::move(pktCopy), realFd]() {
+                            this->handleInterceptedDnsPacket(pktCopy, realFd);
+                            this->dnsShimQueriesInFlight.fetch_sub(1);
+                        }).detach();
+                    } else {
+                        dnsShimQueriesInFlight.fetch_sub(1);
+                    }
+                } else {
+                    (void)write(shimFd, buf.data(), static_cast<size_t>(n));
+                }
+            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                break;
+            }
+        }
+
+        if (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) {
+            if (pfds[1].revents & (POLLERR | POLLHUP)) {
+                break;
+            }
+            ssize_t n = read(shimFd, buf.data(), buf.size());
+            if (n > 0) {
+                std::lock_guard<std::mutex> wlock(tunWriteMutex);
+                if (dnsShimRunning.load() && tunRealFd == realFd) {
+                    (void)write(realFd, buf.data(), static_cast<size_t>(n));
+                }
+            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                break;
+            }
+        }
+    }
+    LOGI("TUN DNS interception shim exited");
 }
 
 void TunnelEngine::disconnect() {
@@ -516,7 +789,8 @@ void TunnelEngine::disconnect() {
         shutdown(tunFd[1], SHUT_RDWR);
     }
 
-    /* 2. Stop OpenVPN client session */
+    /* 2. Stop TUN DNS shim (if active) and OpenVPN client session */
+    stopDnsShim();
     if (ovpnClient) {
         try { ovpnClient->stop(); } catch (...) {}
     }
@@ -558,12 +832,6 @@ void TunnelEngine::disconnect() {
     /* 5. Close socketpair fds */
     if (tunFd[0] >= 0) { close(tunFd[0]); tunFd[0] = -1; }
     if (tunFd[1] >= 0) { close(tunFd[1]); tunFd[1] = -1; }
-
-    /* 6. Close vpnModeFd if in TUN mode */
-    if (vpnModeFd >= 0) {
-        close(vpnModeFd);
-        vpnModeFd = -1;
-    }
 
     bytesIn.store(0);
     bytesOut.store(0);
@@ -809,9 +1077,13 @@ void TunnelEngine::startLwip() {
     }
 
     /* Initial default configuration */
-    std::string d1 = !customDns1.empty() ? customDns1 : "1.1.1.1";
-    std::string d2 = !customDns2.empty() ? customDns2 : "8.8.8.8";
-    g_lwipTunnel->configure("10.8.0.2", 24, "10.8.0.1", d1, d2);
+    std::string d1, d2;
+    {
+        std::lock_guard<std::mutex> lock(dnsMutex);
+        d1 = !customDns1.empty() ? customDns1 : "1.1.1.1";
+        d2 = !customDns2.empty() ? customDns2 : "8.8.8.8";
+    }
+    g_lwipTunnel->configure("10.8.0.2", 24, "10.8.0.1", d1, d2, 1500);
 
     /* Start lwIP event loop thread */
     lwipThread = std::thread(&TunnelEngine::lwipEventLoop, this);

@@ -239,7 +239,8 @@ class OvpnParser {
         val profileName = fileName
             .removeSuffix(".ovpn")
             .removeSuffix(".conf")
-            .replace(Regex("[^a-zA-Z0-9._\\-\\s]"), "_")
+            .replace(Regex("[^\\p{L}\\p{N}._\\-\\s]"), "_")
+            .trim()
             .ifEmpty { "Imported Profile" }
 
         val profile = if (errors.isEmpty()) {

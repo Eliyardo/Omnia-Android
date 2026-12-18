@@ -9,7 +9,7 @@ Thank you for your interest in contributing to Omnia-Android. Omnia is a securit
 To build and contribute to Omnia-Android, set up the following prerequisites:
 
 - **JDK**: Java Development Kit 17 (Eclipse Temurin or OpenJDK 17).
-- **Android SDK**: Compile SDK `35`, Target SDK `35`, Minimum SDK `26` (Android 8.0 Oreo).
+- **Android SDK**: Compile SDK `35`, Target SDK `35`, Minimum SDK `29` (Android 10).
 - **Android NDK**: Version `27.2.12479018` (NDK r27c).
 - **CMake**: Version `3.22.1` or higher.
 - **Android Studio**: Android Studio Ladybug / Meerkat or later with NDK support.

@@ -90,7 +90,7 @@ The application operates in two distinct modes:
 2. Incoming connections pass through the JNI bridge into **lwIP (Lightweight IP 2.2.0)**.
 3. lwIP manages TCP/UDP state machines in userspace and produces raw IP frames written to a UNIX `socketpair`.
 4. OpenVPN 3 Core encrypts the frames and transmits them across the physical transport socket.
-5. No system `VpnService` interface is created, allowing simultaneous operation alongside other VPNs or network tools.
+5. No system `VpnService` interface is created, allowing simultaneous operation alongside other VPNs or network tools. Note: Proxy Mode's embedded lwIP virtual interface currently routes IPv4 traffic inside the tunnel.
 
 ---
 
@@ -163,10 +163,10 @@ cd Omnia-Android
 ```
 
 Release APKs are output to `app/build/outputs/apk/release/`:
-- `Omnia-1.2.0-arm64-v8a-release.apk`
-- `Omnia-1.2.0-armeabi-v7a-release.apk`
-- `Omnia-1.2.0-x86_64-release.apk`
-- `Omnia-1.2.0-universal-release.apk`
+- `Omnia-1.3.0-arm64-v8a-release.apk`
+- `Omnia-1.3.0-armeabi-v7a-release.apk`
+- `Omnia-1.3.0-x86_64-release.apk`
+- `Omnia-1.3.0-universal-release.apk`
 
 ---
 

@@ -9,6 +9,9 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.eliyardo.omnia.dns.DnsConfig
+import com.eliyardo.omnia.dns.DnsEndpoint
+import com.eliyardo.omnia.dns.DnsProtocol
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -27,16 +30,18 @@ class AppSettings(private val context: Context) {
         val PROXY_USERNAME = stringPreferencesKey("proxy_username")
         val PROXY_PASSWORD = stringPreferencesKey("proxy_password")
         val DNS_MODE = stringPreferencesKey("dns_mode") // "remote" or "local"
-        val DNS_PROVIDER = stringPreferencesKey("dns_provider") // "server", "cloudflare", "google", "quad9", "adguard", "custom"
+        val DNS_PROVIDER = stringPreferencesKey("dns_provider") // "server" or "custom"
+        val CUSTOM_DNS_PROTOCOL = stringPreferencesKey("custom_dns_protocol") // "udp", "tcp", "doh", "dot"
         val CUSTOM_DNS_PRIMARY = stringPreferencesKey("custom_dns_primary")
         val CUSTOM_DNS_SECONDARY = stringPreferencesKey("custom_dns_secondary")
+        val CUSTOM_DNS_BOOTSTRAP_PROTOCOL = stringPreferencesKey("custom_dns_bootstrap_protocol") // "udp" or "tcp"
+        val CUSTOM_DNS_BOOTSTRAP = stringPreferencesKey("custom_dns_bootstrap")
         val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val RECONNECT_DELAY_SECONDS = intPreferencesKey("reconnect_delay_seconds")
         val LOG_LEVEL = intPreferencesKey("log_level")
         val BIND_ADDRESS = stringPreferencesKey("bind_address")
         val ALLOW_LAN = booleanPreferencesKey("allow_lan")
         val IPV6_ENABLED = booleanPreferencesKey("ipv6_enabled")
-        val LEGACY_CRYPTO = booleanPreferencesKey("legacy_crypto")
         val BLOCK_TRAFFIC_ON_DROP = booleanPreferencesKey("block_traffic_on_drop")
 
         // Protocol Override & Connection Timeout
@@ -90,10 +95,6 @@ class AppSettings(private val context: Context) {
         const val DNS_MODE_LOCAL = "local"
 
         const val DNS_PROVIDER_SERVER = "server"
-        const val DNS_PROVIDER_CLOUDFLARE = "cloudflare"
-        const val DNS_PROVIDER_GOOGLE = "google"
-        const val DNS_PROVIDER_QUAD9 = "quad9"
-        const val DNS_PROVIDER_ADGUARD = "adguard"
         const val DNS_PROVIDER_CUSTOM = "custom"
 
         const val SPLIT_TUNNEL_ALLOWLIST = "allowlist"
@@ -102,23 +103,67 @@ class AppSettings(private val context: Context) {
         const val DEFAULT_SOCKS5_PORT = 10880
         const val DEFAULT_HTTP_PORT = 10890
 
+        private val IPV4_REGEX = Regex("^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$")
+
         /**
-         * Returns a pair of DNS IP addresses (primary, secondary) based on provider.
-         * If provider is "server", returns null so OpenVPN-pushed DNS is used.
+         * Validates an IPv4 or IPv6 literal without performing any DNS lookup.
+         */
+        fun isValidIpAddress(ip: String): Boolean {
+            val trimmed = ip.trim()
+            if (trimmed.isEmpty()) return false
+            if (IPV4_REGEX.matches(trimmed)) return true
+            if (trimmed.contains(':') && trimmed.matches(Regex("^[0-9a-fA-F:.]+$"))) {
+                return try {
+                    java.net.InetAddress.getByName(trimmed) is java.net.Inet6Address
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            return false
+        }
+
+        /**
+         * Resolves custom DNS settings into a typed [DnsConfig].
+         * Returns null when [provider] is [DNS_PROVIDER_SERVER] (use OpenVPN server-pushed DNS)
+         * or when custom primary endpoint is blank/invalid.
+         */
+        fun resolveCustomDnsConfig(
+            provider: String,
+            protocolId: String,
+            customPrimary: String,
+            customSecondary: String,
+            bootstrapProtocolId: String,
+            bootstrapRaw: String
+        ): DnsConfig? {
+            if (provider != DNS_PROVIDER_CUSTOM) return null
+            val protocol = DnsProtocol.fromId(protocolId)
+            val primary = DnsEndpoint.parse(customPrimary, protocol) ?: return null
+            val secondary = customSecondary.trim().takeIf { it.isNotEmpty() }
+                ?.let { DnsEndpoint.parse(it, protocol) }
+            val bootstrapProtocol = DnsProtocol.fromId(bootstrapProtocolId).let {
+                if (it == DnsProtocol.TCP) DnsProtocol.TCP else DnsProtocol.UDP
+            }
+            val bootstrapEndpoint = bootstrapRaw.trim().takeIf { it.isNotEmpty() }
+                ?.let { DnsEndpoint.parse(it, bootstrapProtocol) }
+            return DnsConfig(
+                protocol = protocol,
+                primary = primary,
+                secondary = secondary,
+                bootstrapProtocol = bootstrapProtocol,
+                bootstrapEndpoint = bootstrapEndpoint
+            )
+        }
+
+        /**
+         * Legacy helper returning plain IPv4/IPv6 pairs only for plain UDP custom DNS
+         * (kept for unit-test/compatibility callers). Returns null for server-pushed DNS.
          */
         fun resolveDnsIps(provider: String, customPrimary: String, customSecondary: String): Pair<String, String>? {
-            return when (provider) {
-                DNS_PROVIDER_CLOUDFLARE -> Pair("1.1.1.1", "1.0.0.1")
-                DNS_PROVIDER_GOOGLE -> Pair("8.8.8.8", "8.8.4.4")
-                DNS_PROVIDER_QUAD9 -> Pair("9.9.9.9", "149.112.112.112")
-                DNS_PROVIDER_ADGUARD -> Pair("94.140.14.14", "94.140.15.15")
-                DNS_PROVIDER_CUSTOM -> {
-                    val p = customPrimary.trim().ifEmpty { "1.1.1.1" }
-                    val s = customSecondary.trim().ifEmpty { "1.0.0.1" }
-                    Pair(p, s)
-                }
-                else -> null // Use OpenVPN server-pushed DNS
-            }
+            if (provider != DNS_PROVIDER_CUSTOM) return null
+            val p = customPrimary.trim()
+            if (p.isEmpty() || !isValidIpAddress(p)) return null
+            val s = customSecondary.trim().takeIf { isValidIpAddress(it) } ?: p
+            return Pair(p, s)
         }
     }
     
@@ -128,27 +173,30 @@ class AppSettings(private val context: Context) {
     val httpPort: Flow<Int> = context.dataStore.data.map { it[HTTP_PORT] ?: DEFAULT_HTTP_PORT }
     val proxyAuthEnabled: Flow<Boolean> = context.dataStore.data.map { it[PROXY_AUTH_ENABLED] ?: false }
     val proxyUsername: Flow<String> = context.dataStore.data.map { it[PROXY_USERNAME] ?: "" }
-    val proxyPassword: Flow<String> = context.dataStore.data
+    private val proxyPasswordResult: Flow<com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult> = context.dataStore.data
         .map { it[PROXY_PASSWORD] ?: "" }
         .distinctUntilChanged()
-        .map { raw ->
-            if (raw.isNotEmpty()) {
-                val decrypted = com.eliyardo.omnia.security.KeystoreHelper.decrypt(raw)
-                // If Keystore decryption fails, treat as invalidated and return empty (never leak raw ciphertext)
-                decrypted
-            } else ""
-        }
+        .map { raw -> com.eliyardo.omnia.security.KeystoreHelper.decryptWithResult(raw) }
+    val proxyPassword: Flow<String> = proxyPasswordResult.map { res ->
+        if (res is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success) res.decryptedText else ""
+    }
+    val proxyPasswordDecryptError: Flow<Boolean> = proxyPasswordResult.map { res ->
+        res !is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success &&
+            res !is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Empty
+    }
     val dnsMode: Flow<String> = context.dataStore.data.map { it[DNS_MODE] ?: DNS_MODE_REMOTE }
     val dnsProvider: Flow<String> = context.dataStore.data.map { it[DNS_PROVIDER] ?: DNS_PROVIDER_SERVER }
-    val customDnsPrimary: Flow<String> = context.dataStore.data.map { it[CUSTOM_DNS_PRIMARY] ?: "1.1.1.1" }
-    val customDnsSecondary: Flow<String> = context.dataStore.data.map { it[CUSTOM_DNS_SECONDARY] ?: "1.0.0.1" }
+    val customDnsProtocol: Flow<String> = context.dataStore.data.map { it[CUSTOM_DNS_PROTOCOL] ?: DnsProtocol.UDP.id }
+    val customDnsPrimary: Flow<String> = context.dataStore.data.map { it[CUSTOM_DNS_PRIMARY] ?: "" }
+    val customDnsSecondary: Flow<String> = context.dataStore.data.map { it[CUSTOM_DNS_SECONDARY] ?: "" }
+    val customDnsBootstrapProtocol: Flow<String> = context.dataStore.data.map { it[CUSTOM_DNS_BOOTSTRAP_PROTOCOL] ?: DnsProtocol.UDP.id }
+    val customDnsBootstrap: Flow<String> = context.dataStore.data.map { it[CUSTOM_DNS_BOOTSTRAP] ?: "" }
     val autoReconnect: Flow<Boolean> = context.dataStore.data.map { it[AUTO_RECONNECT] ?: true }
     val reconnectDelaySeconds: Flow<Int> = context.dataStore.data.map { it[RECONNECT_DELAY_SECONDS] ?: 5 }
     val logLevel: Flow<Int> = context.dataStore.data.map { it[LOG_LEVEL] ?: 3 }
     val bindAddress: Flow<String> = context.dataStore.data.map { it[BIND_ADDRESS] ?: "127.0.0.1" }
     val allowLan: Flow<Boolean> = context.dataStore.data.map { it[ALLOW_LAN] ?: false }
     val ipv6Enabled: Flow<Boolean> = context.dataStore.data.map { it[IPV6_ENABLED] ?: true }
-    val legacyCrypto: Flow<Boolean> = context.dataStore.data.map { it[LEGACY_CRYPTO] ?: false }
     val blockTrafficOnDrop: Flow<Boolean> = context.dataStore.data.map { it[BLOCK_TRAFFIC_ON_DROP] ?: true }
 
     val vpnProtocolOverride: Flow<String> = context.dataStore.data.map { it[VPN_PROTOCOL_OVERRIDE] ?: PROTO_ADAPTIVE }
@@ -162,14 +210,17 @@ class AppSettings(private val context: Context) {
     val upstreamProxyHost: Flow<String> = context.dataStore.data.map { it[UPSTREAM_PROXY_HOST] ?: "" }
     val upstreamProxyPort: Flow<Int> = context.dataStore.data.map { it[UPSTREAM_PROXY_PORT] ?: 8080 }
     val upstreamProxyUsername: Flow<String> = context.dataStore.data.map { it[UPSTREAM_PROXY_USERNAME] ?: "" }
-    val upstreamProxyPassword: Flow<String> = context.dataStore.data
+    private val upstreamProxyPasswordResult: Flow<com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult> = context.dataStore.data
         .map { it[UPSTREAM_PROXY_PASSWORD] ?: "" }
         .distinctUntilChanged()
-        .map { raw ->
-            if (raw.isNotEmpty()) {
-                com.eliyardo.omnia.security.KeystoreHelper.decrypt(raw)
-            } else ""
-        }
+        .map { raw -> com.eliyardo.omnia.security.KeystoreHelper.decryptWithResult(raw) }
+    val upstreamProxyPassword: Flow<String> = upstreamProxyPasswordResult.map { res ->
+        if (res is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success) res.decryptedText else ""
+    }
+    val upstreamProxyPasswordDecryptError: Flow<Boolean> = upstreamProxyPasswordResult.map { res ->
+        res !is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success &&
+            res !is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Empty
+    }
     val upstreamProxyAllowCleartext: Flow<Boolean> = context.dataStore.data.map { it[UPSTREAM_PROXY_ALLOW_CLEARTEXT] ?: false }
 
     val splitTunnelEnabled: Flow<Boolean> = context.dataStore.data.map { it[SPLIT_TUNNEL_ENABLED] ?: false }
@@ -236,8 +287,19 @@ class AppSettings(private val context: Context) {
 
     suspend fun setCustomDns(primary: String, secondary: String) {
         context.dataStore.edit {
-            it[CUSTOM_DNS_PRIMARY] = primary
-            it[CUSTOM_DNS_SECONDARY] = secondary
+            it[CUSTOM_DNS_PRIMARY] = primary.trim()
+            it[CUSTOM_DNS_SECONDARY] = secondary.trim()
+        }
+    }
+
+    suspend fun setCustomDnsProtocol(protocol: String) {
+        context.dataStore.edit { it[CUSTOM_DNS_PROTOCOL] = protocol }
+    }
+
+    suspend fun setCustomDnsBootstrap(protocol: String, endpoint: String) {
+        context.dataStore.edit {
+            it[CUSTOM_DNS_BOOTSTRAP_PROTOCOL] = protocol
+            it[CUSTOM_DNS_BOOTSTRAP] = endpoint.trim()
         }
     }
     
@@ -265,13 +327,6 @@ class AppSettings(private val context: Context) {
         context.dataStore.edit { it[IPV6_ENABLED] = enabled }
     }
     
-    suspend fun setLegacyCrypto(enabled: Boolean) {
-        context.dataStore.edit {
-            it[LEGACY_CRYPTO] = enabled
-            it[SECURITY_LEVEL] = if (enabled) SECURITY_LEVEL_LEGACY else SECURITY_LEVEL_PREFERRED
-        }
-    }
-
     suspend fun setSplitTunnelEnabled(enabled: Boolean) {
         context.dataStore.edit { it[SPLIT_TUNNEL_ENABLED] = enabled }
     }
@@ -306,7 +361,6 @@ class AppSettings(private val context: Context) {
     suspend fun setSecurityLevel(level: String) {
         context.dataStore.edit {
             it[SECURITY_LEVEL] = level
-            it[LEGACY_CRYPTO] = (level != SECURITY_LEVEL_PREFERRED)
         }
     }
 
@@ -342,13 +396,5 @@ class AppSettings(private val context: Context) {
             }
             if (allowCleartext != null) it[UPSTREAM_PROXY_ALLOW_CLEARTEXT] = allowCleartext
         }
-    }
-
-    /**
-     * Returns a pair of DNS IP addresses (primary, secondary) based on provider.
-     * If provider is "server", returns null so OpenVPN-pushed DNS is used.
-     */
-    fun resolveDnsIps(provider: String, customPrimary: String, customSecondary: String): Pair<String, String>? {
-        return Companion.resolveDnsIps(provider, customPrimary, customSecondary)
     }
 }

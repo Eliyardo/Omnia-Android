@@ -1,0 +1,264 @@
+package com.eliyardo.omnia.dns
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.InetAddress
+
+class TunnelDnsResolverTest {
+
+    private class FakeTransport(
+        var udpHandler: (host: String, port: Int, query: ByteArray) -> ByteArray? = { _, _, _ -> null },
+        var tcpHandler: (host: String, port: Int, query: ByteArray) -> ByteArray? = { _, _, _ -> null },
+        var tlsHandler: (connectIp: String, port: Int, sniHost: String, isIpLiteral: Boolean, written: ByteArray) -> ByteArray? =
+            { _, _, _, _, _ -> null }
+    ) : TunnelDnsTransport {
+        val udpCalls = mutableListOf<Pair<String, Int>>()
+        val tcpCalls = mutableListOf<Pair<String, Int>>()
+        val tlsCalls = mutableListOf<Triple<String, Int, String>>()
+
+        override fun exchangeUdp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? {
+            udpCalls.add(host to port)
+            return udpHandler(host, port, query)
+        }
+
+        override fun exchangeTcp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? {
+            tcpCalls.add(host to port)
+            return tcpHandler(host, port, query)
+        }
+
+        override fun exchangeTls(
+            connectIp: String,
+            port: Int,
+            sniHost: String,
+            isIpLiteral: Boolean,
+            timeoutMs: Int,
+            session: (input: InputStream, write: (ByteArray) -> Unit) -> ByteArray?
+        ): ByteArray? {
+            tlsCalls.add(Triple(connectIp, port, sniHost))
+            val captured = ByteArrayOutputStream()
+            var responseBytes: ByteArray? = null
+            // First capture write payload, then replay TLS stream
+            val dummyInput = ByteArrayInputStream(ByteArray(0))
+            // Execute session with lazy input stream backed by tlsHandler output
+            val lazyInput = object : InputStream() {
+                private var delegate: ByteArrayInputStream? = null
+                private fun ensureDelegate(): ByteArrayInputStream {
+                    if (delegate == null) {
+                        responseBytes = tlsHandler(connectIp, port, sniHost, isIpLiteral, captured.toByteArray())
+                        delegate = ByteArrayInputStream(responseBytes ?: ByteArray(0))
+                    }
+                    return delegate!!
+                }
+                override fun read(): Int = ensureDelegate().read()
+                override fun read(b: ByteArray, off: Int, len: Int): Int = ensureDelegate().read(b, off, len)
+            }
+            val result = session(lazyInput) { bytes -> captured.write(bytes) }
+            // Ensure tlsHandler ran even if session didn't read
+            if (responseBytes == null && captured.size() == 0) {
+                return dummyInput.let { null }
+            }
+            return result
+        }
+    }
+
+    private fun buildAResponse(query: ByteArray, ip: String, ttlSeconds: Int = 120, truncated: Boolean = false): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(query)
+        val resp = out.toByteArray()
+        resp[2] = (if (truncated) 0x83 else 0x81).toByte()
+        resp[3] = 0x80.toByte()
+        resp[6] = 0x00
+        resp[7] = 0x01
+
+        val ipBytes = InetAddress.getByName(ip).address
+        val full = ByteArrayOutputStream()
+        full.write(resp)
+        full.write(0xC0); full.write(0x0C) // pointer to QNAME at offset 12
+        full.write(0x00); full.write(0x01) // TYPE A
+        full.write(0x00); full.write(0x01) // CLASS IN
+        full.write((ttlSeconds shr 24) and 0xFF)
+        full.write((ttlSeconds shr 16) and 0xFF)
+        full.write((ttlSeconds shr 8) and 0xFF)
+        full.write(ttlSeconds and 0xFF)
+        full.write(0x00); full.write(ipBytes.size)
+        full.write(ipBytes)
+        return full.toByteArray()
+    }
+
+    @Test
+    fun plainUdp_fallsBackToTcpWhenTruncated() {
+        val transport = FakeTransport(
+            udpHandler = { _, _, q -> buildAResponse(q, "1.2.3.4", truncated = true) },
+            tcpHandler = { _, _, q -> buildAResponse(q, "5.6.7.8", truncated = false) }
+        )
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.UDP,
+            primary = DnsEndpoint.parse("1.1.1.1", DnsProtocol.UDP)!!
+        )
+        val resolver = TunnelDnsResolver(cfg, transport)
+        assertEquals("5.6.7.8", resolver.resolveDomain("example.com"))
+        assertEquals(listOf("1.1.1.1" to 53), transport.udpCalls)
+        assertEquals(listOf("1.1.1.1" to 53), transport.tcpCalls)
+    }
+
+    @Test
+    fun primaryFailure_failsOverToSecondary() {
+        val transport = FakeTransport(
+            udpHandler = { host, _, q ->
+                if (host == "1.1.1.1") null else buildAResponse(q, "9.8.7.6")
+            }
+        )
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.UDP,
+            primary = DnsEndpoint.parse("1.1.1.1", DnsProtocol.UDP)!!,
+            secondary = DnsEndpoint.parse("9.9.9.9:5353", DnsProtocol.UDP)
+        )
+        val resolver = TunnelDnsResolver(cfg, transport)
+        assertEquals("9.8.7.6", resolver.resolveDomain("failover.example"))
+        assertEquals(listOf("1.1.1.1" to 53, "9.9.9.9" to 5353), transport.udpCalls)
+    }
+
+    @Test
+    fun forwardRawQuery_rewritesTransactionIdBackToClient() {
+        val transport = FakeTransport(
+            udpHandler = { _, _, q -> buildAResponse(DnsWireCodec.rewriteTransactionId(q, 0x1111), "93.184.216.34") }
+        )
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.UDP,
+            primary = DnsEndpoint.parse("1.1.1.1", DnsProtocol.UDP)!!
+        )
+        val resolver = TunnelDnsResolver(cfg, transport)
+        val clientQuery = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0xCAFE)
+        val resp = resolver.forwardRawQuery(clientQuery)
+        assertNotNull(resp)
+        assertEquals(0xCA.toByte(), resp!![0])
+        assertEquals(0xFE.toByte(), resp[1])
+    }
+
+    @Test
+    fun resolveDomain_cachesPositiveAndNegativeResults() {
+        val transport = FakeTransport(
+            udpHandler = { _, _, q ->
+                val parsed = DnsWireCodec.parseQuestion(q)
+                if (parsed?.domain == "cached.test") buildAResponse(q, "10.20.30.40", ttlSeconds = 300) else null
+            }
+        )
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.UDP,
+            primary = DnsEndpoint.parse("1.1.1.1", DnsProtocol.UDP)!!
+        )
+        val resolver = TunnelDnsResolver(cfg, transport)
+
+        assertEquals("10.20.30.40", resolver.resolveDomain("cached.test"))
+        assertEquals("10.20.30.40", resolver.resolveDomain("cached.test"))
+        assertEquals("Positive result should be cached", 1, transport.udpCalls.size)
+
+        assertNull(resolver.resolveDomain("missing.test"))
+        assertNull(resolver.resolveDomain("missing.test"))
+        assertEquals("Negative result should be cached", 2, transport.udpCalls.size)
+    }
+
+    @Test
+    fun dot_usesServerPushedBootstrapWhenCustomBootstrapUnset() {
+        val transport = FakeTransport(
+            udpHandler = { host, _, q ->
+                if (host == "10.8.0.1") buildAResponse(q, "9.9.9.9") else null
+            },
+            tlsHandler = { connectIp, port, sniHost, isIpLiteral, written ->
+                assertEquals("9.9.9.9", connectIp)
+                assertEquals(853, port)
+                assertEquals("dns.quad9.net", sniHost)
+                assertEquals(false, isIpLiteral)
+                val qLen = ((written[0].toInt() and 0xFF) shl 8) or (written[1].toInt() and 0xFF)
+                val rawQ = written.copyOfRange(2, 2 + qLen)
+                frameTcpQuery(buildAResponse(rawQ, "149.112.112.112"))
+            }
+        )
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.DOT,
+            primary = DnsEndpoint.parse("tls://dns.quad9.net", DnsProtocol.DOT)!!
+        )
+        val resolver = TunnelDnsResolver(cfg, transport)
+
+        // Without any bootstrap DNS or server-pushed DNS, must fail closed (never leak to system DNS)
+        assertNull(resolver.resolveDomain("example.com"))
+        assertTrue(transport.tlsCalls.isEmpty())
+
+        resolver.clearCaches()
+        resolver.updateServerPushedDns(listOf("10.8.0.1"))
+        assertEquals("149.112.112.112", resolver.resolveDomain("example.com"))
+        assertEquals(listOf("10.8.0.1" to 53), transport.udpCalls)
+        assertEquals(1, transport.tlsCalls.size)
+    }
+
+    @Test
+    fun doh_parsesContentLengthAndChunkedAndRejectsNon200() {
+        val query = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0x2222)
+        val dnsBody = buildAResponse(query, "203.0.113.10")
+
+        // 1. Content-Length response
+        val clTransport = FakeTransport(
+            tlsHandler = { _, _, _, _, _ ->
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: ${dnsBody.size}\r\n\r\n"
+                    .toByteArray(Charsets.US_ASCII)
+                hdr + dnsBody
+            }
+        )
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.DOH,
+            primary = DnsEndpoint.parse("https://1.1.1.1/dns-query", DnsProtocol.DOH)!!
+        )
+        val clResp = TunnelDnsResolver(cfg, clTransport).forwardRawQuery(query)
+        assertNotNull(clResp)
+        assertArrayEquals(dnsBody, clResp)
+
+        // 2. Chunked transfer-encoding response
+        val chunkSizeHex = dnsBody.size.toString(16)
+        val chunkedPayload = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$chunkSizeHex\r\n"
+            .toByteArray(Charsets.US_ASCII) + dnsBody + "\r\n0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+        val chunkTransport = FakeTransport(tlsHandler = { _, _, _, _, _ -> chunkedPayload })
+        val chunkResp = TunnelDnsResolver(cfg, chunkTransport).forwardRawQuery(query)
+        assertNotNull(chunkResp)
+        assertArrayEquals(dnsBody, chunkResp)
+
+        // 3. Non-200 HTTP status rejected
+        val errTransport = FakeTransport(
+            tlsHandler = { _, _, _, _, _ ->
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+            }
+        )
+        assertNull(TunnelDnsResolver(cfg, errTransport).forwardRawQuery(query))
+    }
+
+    @Test
+    fun dot_usesCustomTcpBootstrapWhenConfigured() {
+        val transport = FakeTransport(
+            tcpHandler = { host, port, q ->
+                if (host == "1.0.0.1" && port == 5353) buildAResponse(q, "8.8.8.8") else null
+            },
+            tlsHandler = { connectIp, _, _, _, written ->
+                assertEquals("8.8.8.8", connectIp)
+                val qLen = ((written[0].toInt() and 0xFF) shl 8) or (written[1].toInt() and 0xFF)
+                val rawQ = written.copyOfRange(2, 2 + qLen)
+                frameTcpQuery(buildAResponse(rawQ, "93.184.216.34"))
+            }
+        )
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.DOT,
+            primary = DnsEndpoint.parse("dns.google", DnsProtocol.DOT)!!,
+            bootstrapProtocol = DnsProtocol.TCP,
+            bootstrapEndpoint = DnsEndpoint.parse("1.0.0.1:5353", DnsProtocol.TCP)
+        )
+        val resolver = TunnelDnsResolver(cfg, transport)
+        assertEquals("93.184.216.34", resolver.resolveDomain("example.com"))
+        assertEquals(listOf("1.0.0.1" to 5353), transport.tcpCalls)
+        assertTrue(transport.udpCalls.isEmpty())
+    }
+}

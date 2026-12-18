@@ -38,6 +38,8 @@ struct TunnelCallbacks {
     jmethodID onLog = nullptr;
     jmethodID onProtectSocket = nullptr;
     jmethodID onEstablishVpn = nullptr;
+    jmethodID onServerDnsPushed = nullptr;
+    jmethodID onTunDnsQuery = nullptr;
 
     JNIEnv* getEnv();
     void log(int level, const char* fmt, ...);
@@ -56,6 +58,8 @@ struct TunnelCallbacks {
                      bool rerouteGwIpv4,
                      bool rerouteGwIpv6,
                      const std::vector<std::string>& excludedRoutes);
+    void serverDnsPushed(const std::vector<std::string>& dns);
+    std::vector<uint8_t> tunDnsQuery(const uint8_t* query, int length);
 };
 
 /*
@@ -104,7 +108,8 @@ public:
                 int upstreamProxyPort = 0,
                 const std::string& upstreamProxyUser = "",
                 const std::string& upstreamProxyPass = "",
-                bool upstreamProxyAllowCleartext = true);
+                bool upstreamProxyAllowCleartext = true,
+                bool interceptDns = false);
     void disconnect();
     void destroy();
     void setCustomDns(const std::string& dns1, const std::string& dns2);
@@ -129,7 +134,9 @@ public:
 
     /* Called when OpenVPN establishes the tunnel interface */
     void onTunnelEstablished(const std::string& ip, int prefix, const std::string& gw,
-                             const std::vector<std::string>& dns);
+                             const std::vector<std::string>& dns, int mtu = 1500);
+    int wrapTunFdForDnsIntercept(int realTunFd);
+    bool isDnsInterceptEnabled() const { return interceptDnsEnabled.load(); }
 
     std::shared_ptr<TunnelConnection> getConnection(int connId);
 
@@ -144,12 +151,25 @@ private:
 
     /* Transport thread for lwIP event loop */
     std::thread lwipThread;
+    std::mutex dnsMutex;
     std::string customDns1;
     std::string customDns2;
     std::vector<std::string> lastPushedDns;
 
     int tunFd[2] = {-1, -1};  /* socketpair: [0]=core side, [1]=lwip side */
-    int vpnModeFd = -1;       /* Android OS tun interface fd (when in TUN mode) */
+
+    /* TUN Mode DNS interception shim */
+    std::atomic<bool> interceptDnsEnabled{false};
+    std::atomic<bool> dnsShimRunning{false};
+    std::atomic<int> dnsShimQueriesInFlight{0};
+    int dnsShimFd[2] = {-1, -1}; /* socketpair: [0]=core side, [1]=shim side */
+    int tunRealFd = -1;          /* real Android tun0 fd (not owned/closed by shim) */
+    std::mutex tunWriteMutex;
+    std::mutex dnsShimMutex;
+    std::thread dnsShimThread;
+    void dnsShimLoop(int realFd, int shimFd);
+    void stopDnsShim();
+    void handleInterceptedDnsPacket(const std::vector<uint8_t>& packet, int realFd);
 
     /* OpenVPN 3 Core client and thread */
     std::unique_ptr<OpenVpnClientImpl> ovpnClient;

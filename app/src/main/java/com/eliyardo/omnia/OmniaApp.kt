@@ -20,8 +20,13 @@ class OmniaApp : Application() {
         fun writeCrashLog(context: android.content.Context, log: String) {
             try {
                 val crashFile = File(context.filesDir, CRASH_LOG_FILE)
-                val capped = log.take(MAX_CRASH_LOG_BYTES)
-                crashFile.writeText(capped)
+                val bytes = log.toByteArray(Charsets.UTF_8)
+                val capped = if (bytes.size > MAX_CRASH_LOG_BYTES) {
+                    String(bytes, 0, MAX_CRASH_LOG_BYTES, Charsets.UTF_8)
+                } else {
+                    log
+                }
+                crashFile.writeText(capped, Charsets.UTF_8)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed writing crash log", e)
             }
@@ -50,7 +55,11 @@ class OmniaApp : Application() {
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to save crash log", e)
             } finally {
-                defaultHandler?.uncaughtException(thread, throwable)
+                if (defaultHandler != null) {
+                    defaultHandler.uncaughtException(thread, throwable)
+                } else {
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                }
             }
         }
     }

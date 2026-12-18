@@ -35,18 +35,23 @@ extern "C" u32_t sys_now(void) {
     return static_cast<u32_t>(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
-LwipTunnel* g_activeLwipTunnel = nullptr;
-
 LwipTunnel::LwipTunnel(TunnelEngine* eng) : engine(eng) {
-    g_activeLwipTunnel = this;
     memset(&tunNetif, 0, sizeof(tunNetif));
 }
 
 LwipTunnel::~LwipTunnel() {
-    if (g_activeLwipTunnel == this) {
-        g_activeLwipTunnel = nullptr;
-    }
     shutdown();
+}
+
+LwipTunnel::CallbackCtx* LwipTunnel::registerCallbackCtx(int connId) {
+    auto ctx = std::make_unique<CallbackCtx>(this, connId);
+    CallbackCtx* raw = ctx.get();
+    cbContexts[connId] = std::move(ctx);
+    return raw;
+}
+
+void LwipTunnel::unregisterCallbackCtx(int connId) {
+    cbContexts.erase(connId);
 }
 
 bool LwipTunnel::init(int fd) {
@@ -68,7 +73,8 @@ bool LwipTunnel::init(int fd) {
 
 void LwipTunnel::configure(const std::string& localIp, int prefixLen,
                            const std::string& gateway,
-                           const std::string& dns1, const std::string& dns2) {
+                           const std::string& dns1, const std::string& dns2,
+                           int mtu) {
     std::lock_guard<std::recursive_mutex> lock(lwipMutex);
     if (!initialized) return;
 
@@ -81,13 +87,18 @@ void LwipTunnel::configure(const std::string& localIp, int prefixLen,
     uint32_t maskVal = (prefixLen <= 0 || prefixLen > 32) ? 0 : (~0U << (32 - prefixLen));
     ip4_addr_set_u32(&mask, htonl(maskVal));
 
+    /* Clamp MTU to valid IPv4 bounds */
+    u16_t effectiveMtu = static_cast<u16_t>((mtu >= 576 && mtu <= 1500) ? mtu : 1500);
+
     /* Add or update the virtual network interface */
     tunNetif.state = this;  /* Store LwipTunnel* for callbacks */
 
     if (tunNetif.flags & NETIF_FLAG_UP) {
         netif_set_addr(&tunNetif, &ip, &mask, &gw);
+        tunNetif.mtu = effectiveMtu;
     } else {
         netif_add(&tunNetif, &ip, &mask, &gw, this, netifInitFunc, ip_input);
+        tunNetif.mtu = effectiveMtu;
         netif_set_default(&tunNetif);
         netif_set_up(&tunNetif);
         netif_set_link_up(&tunNetif);
@@ -105,8 +116,8 @@ void LwipTunnel::configure(const std::string& localIp, int prefixLen,
         dns_setserver(1, &dnsAddr);
     }
 
-    LOGI("lwIP configured: IP=%s/%d GW=%s DNS=%s,%s",
-         localIp.c_str(), prefixLen, gateway.c_str(),
+    LOGI("lwIP configured: IP=%s/%d GW=%s MTU=%u DNS=%s,%s",
+         localIp.c_str(), prefixLen, gateway.c_str(), effectiveMtu,
          dns1.c_str(), dns2.c_str());
 }
 
@@ -186,9 +197,9 @@ int LwipTunnel::connectTcp(int connId, const std::string& host, int port) {
         return -1;
     }
 
-    /* Store connId as argument for callbacks */
-    intptr_t connIdPtr = connId;
-    tcp_arg(pcb, reinterpret_cast<void*>(connIdPtr));
+    /* Register per-connection callback context (eliminates global pointer trampoline) */
+    CallbackCtx* cbCtx = registerCallbackCtx(connId);
+    tcp_arg(pcb, cbCtx);
     tcp_err(pcb, tcpErrCb);
     tcp_recv(pcb, tcpRecvCb);
     tcp_sent(pcb, tcpSentCb);
@@ -208,31 +219,46 @@ int LwipTunnel::connectTcp(int connId, const std::string& host, int port) {
         err_t err = tcp_connect(pcb, &destAddr, (u16_t)port, tcpConnectedCb);
         if (err != ERR_OK) {
             LOGE("tcp_connect failed: %d", err);
+            tcp_arg(pcb, nullptr);
+            tcp_recv(pcb, nullptr);
+            tcp_err(pcb, nullptr);
+            tcp_sent(pcb, nullptr);
             tcp_abort(pcb);
+            if (conn) conn->tcp_pcb = nullptr;
+            unregisterCallbackCtx(connId);
             return -1;
         }
         LOGD("TCP connecting to %s:%d (connId=%d)", host.c_str(), port, connId);
     } else {
         /* Need DNS resolution through the tunnel */
         ip_addr_t resolved;
-        err_t dns_err = dns_gethostbyname(host.c_str(), &resolved, dnsFoundCb,
-                                           reinterpret_cast<void*>(connIdPtr));
+        err_t dns_err = dns_gethostbyname(host.c_str(), &resolved, dnsFoundCb, cbCtx);
         if (dns_err == ERR_OK) {
             /* Already cached */
             err_t err = tcp_connect(pcb, &resolved, (u16_t)port, tcpConnectedCb);
             if (err != ERR_OK) {
                 LOGE("tcp_connect after DNS failed: %d", err);
+                tcp_arg(pcb, nullptr);
+                tcp_recv(pcb, nullptr);
+                tcp_err(pcb, nullptr);
+                tcp_sent(pcb, nullptr);
                 tcp_abort(pcb);
+                if (conn) conn->tcp_pcb = nullptr;
+                unregisterCallbackCtx(connId);
                 return -1;
             }
         } else if (dns_err == ERR_INPROGRESS) {
-            /* DNS query sent through tunnel, will callback when done */
+            /* DNS query sent through tunnel; dnsFoundCb completes tcp_connect using conn->port */
             LOGD("DNS resolution in progress for %s (connId=%d)", host.c_str(), connId);
-            /* Store port for use after DNS resolves - use tcp_arg space */
-            /* We'll need to complete the connect in dnsFoundCb */
         } else {
             LOGE("DNS lookup failed for %s: %d", host.c_str(), dns_err);
+            tcp_arg(pcb, nullptr);
+            tcp_recv(pcb, nullptr);
+            tcp_err(pcb, nullptr);
+            tcp_sent(pcb, nullptr);
             tcp_abort(pcb);
+            if (conn) conn->tcp_pcb = nullptr;
+            unregisterCallbackCtx(connId);
             return -1;
         }
     }
@@ -300,7 +326,10 @@ void LwipTunnel::closeTcp(int connId) {
     struct tcp_pcb* pcb = static_cast<struct tcp_pcb*>(conn->tcp_pcb);
     conn->tcp_pcb = nullptr; /* Mark null FIRST to avoid race */
 
-    if (!pcb) return; /* Already freed by lwIP error callback! */
+    if (!pcb) {
+        unregisterCallbackCtx(connId);
+        return; /* Already freed by lwIP error callback! */
+    }
 
     tcp_arg(pcb, nullptr);
     tcp_recv(pcb, nullptr);
@@ -311,6 +340,7 @@ void LwipTunnel::closeTcp(int connId) {
     if (err != ERR_OK) {
         tcp_abort(pcb);
     }
+    unregisterCallbackCtx(connId);
 }
 
 int LwipTunnel::openUdp(int connId) {
@@ -330,8 +360,8 @@ int LwipTunnel::openUdp(int connId) {
         return -1;
     }
 
-    intptr_t connIdPtr = connId;
-    udp_recv(pcb, udpRecvCb, reinterpret_cast<void*>(connIdPtr));
+    CallbackCtx* cbCtx = registerCallbackCtx(connId);
+    udp_recv(pcb, udpRecvCb, cbCtx);
 
     auto conn = engine->getConnection(connId);
     if (conn) {
@@ -388,10 +418,14 @@ void LwipTunnel::closeUdp(int connId) {
     struct udp_pcb* pcb = static_cast<struct udp_pcb*>(conn->udp_pcb);
     conn->udp_pcb = nullptr;
 
-    if (!pcb) return;
+    if (!pcb) {
+        unregisterCallbackCtx(connId);
+        return;
+    }
 
     udp_recv(pcb, nullptr, nullptr);
     udp_remove(pcb);
+    unregisterCallbackCtx(connId);
     LOGD("UDP PCB closed for connId=%d", connId);
 }
 
@@ -465,6 +499,7 @@ void LwipTunnel::shutdown() {
 
     netif_set_down(&tunNetif);
     netif_remove(&tunNetif);
+    cbContexts.clear();
 
     initialized = false;
     LOGI("lwIP shut down");
@@ -524,26 +559,36 @@ err_t LwipTunnel::netifOutput6Func(struct netif* netif, struct pbuf* p, const ip
 }
 
 err_t LwipTunnel::tcpConnectedCb(void* arg, struct tcp_pcb* tpcb, err_t err) {
-    intptr_t connId = reinterpret_cast<intptr_t>(arg);
+    auto* ctx = static_cast<CallbackCtx*>(arg);
+    if (!ctx || !ctx->self) return ERR_OK;
+    LwipTunnel* self = ctx->self;
+    int connId = ctx->connId;
+
     if (err != ERR_OK) {
-        LOGE("TCP connection failed: %d (connId=%d)", err, (int)connId);
+        LOGE("TCP connection failed: %d (connId=%d)", err, connId);
         return ERR_OK;
     }
 
-    LOGD("TCP connected (connId=%d)", (int)connId);
+    LOGD("TCP connected (connId=%d)", connId);
 
-    if (g_activeLwipTunnel && g_activeLwipTunnel->engine) {
-        g_activeLwipTunnel->engine->onLwipConnected((int)connId);
+    if (self->engine) {
+        self->engine->onLwipConnected(connId);
     }
     return ERR_OK;
 }
 
 err_t LwipTunnel::tcpRecvCb(void* arg, struct tcp_pcb* tpcb, struct pbuf* p, err_t err) {
-    intptr_t connId = reinterpret_cast<intptr_t>(arg);
+    auto* ctx = static_cast<CallbackCtx*>(arg);
+    if (!ctx || !ctx->self) {
+        if (p) pbuf_free(p);
+        return ERR_OK;
+    }
+    LwipTunnel* self = ctx->self;
+    int connId = ctx->connId;
 
     if (!p) {
         /* Connection closed by remote */
-        LOGD("TCP connection closed by remote (connId=%d)", (int)connId);
+        LOGD("TCP connection closed by remote (connId=%d)", connId);
         if (tpcb) {
             tcp_arg(tpcb, nullptr);
             tcp_recv(tpcb, nullptr);
@@ -551,13 +596,14 @@ err_t LwipTunnel::tcpRecvCb(void* arg, struct tcp_pcb* tpcb, struct pbuf* p, err
             tcp_sent(tpcb, nullptr);
             tcp_close(tpcb);
         }
-        if (g_activeLwipTunnel && g_activeLwipTunnel->engine) {
-            auto conn = g_activeLwipTunnel->engine->getConnection((int)connId);
+        if (self->engine) {
+            auto conn = self->engine->getConnection(connId);
             if (conn) {
                 conn->tcp_pcb = nullptr;
             }
-            g_activeLwipTunnel->engine->onLwipConnectionClosed((int)connId, "Remote closed");
+            self->engine->onLwipConnectionClosed(connId, "Remote closed");
         }
+        self->unregisterCallbackCtx(connId);
         return ERR_OK;
     }
 
@@ -577,15 +623,18 @@ err_t LwipTunnel::tcpRecvCb(void* arg, struct tcp_pcb* tpcb, struct pbuf* p, err
      * after the Kotlin proxy client consumes and flushes the data. */
     pbuf_free(p);
 
-    if (g_activeLwipTunnel && g_activeLwipTunnel->engine) {
-        g_activeLwipTunnel->engine->onLwipDataReceived((int)connId, buffer.data(), totalLen);
+    if (self->engine) {
+        self->engine->onLwipDataReceived(connId, buffer.data(), totalLen);
     }
 
     return ERR_OK;
 }
 
 void LwipTunnel::tcpErrCb(void* arg, err_t err) {
-    intptr_t connId = reinterpret_cast<intptr_t>(arg);
+    auto* ctx = static_cast<CallbackCtx*>(arg);
+    if (!ctx || !ctx->self) return;
+    LwipTunnel* self = ctx->self;
+    int connId = ctx->connId;
 
     const char* errStr;
     switch (err) {
@@ -597,38 +646,40 @@ void LwipTunnel::tcpErrCb(void* arg, err_t err) {
         default: errStr = "Unknown error"; break;
     }
 
-    LOGE("TCP error on connId=%d: %s (%d)", (int)connId, errStr, err);
+    LOGE("TCP error on connId=%d: %s (%d)", connId, errStr, err);
 
-    if (g_activeLwipTunnel && g_activeLwipTunnel->engine) {
+    if (self->engine) {
         /* PCB is already freed by lwIP when error callback is called */
-        auto conn = g_activeLwipTunnel->engine->getConnection((int)connId);
+        auto conn = self->engine->getConnection(connId);
         if (conn) {
-            conn->tcp_pcb = nullptr; /* PCB already freed */
+            conn->tcp_pcb = nullptr;
         }
-        g_activeLwipTunnel->engine->onLwipError((int)connId, errStr);
+        self->engine->onLwipError(connId, errStr);
     }
+    self->unregisterCallbackCtx(connId);
 }
 
 err_t LwipTunnel::tcpSentCb(void* arg, struct tcp_pcb* tpcb, u16_t len) {
-    intptr_t connId = reinterpret_cast<intptr_t>(arg);
+    auto* ctx = static_cast<CallbackCtx*>(arg);
+    if (!ctx || !ctx->self || !ctx->self->engine) return ERR_OK;
+    LwipTunnel* self = ctx->self;
+    int connId = ctx->connId;
 
     /* Try to flush buffered data */
-    if (g_activeLwipTunnel && g_activeLwipTunnel->engine) {
-        auto conn = g_activeLwipTunnel->engine->getConnection((int)connId);
-        if (conn) {
-            std::lock_guard<std::mutex> lock(conn->sendMutex);
-            if (!conn->sendBuffer.empty()) {
-                u16_t available = tcp_sndbuf(tpcb);
-                int toSend = (conn->sendBuffer.size() < available)
-                             ? (int)conn->sendBuffer.size() : available;
-                if (toSend > 0) {
-                    err_t err = tcp_write(tpcb, conn->sendBuffer.data(),
-                                          (u16_t)toSend, TCP_WRITE_FLAG_COPY);
-                    if (err == ERR_OK) {
-                        conn->sendBuffer.erase(conn->sendBuffer.begin(),
-                                               conn->sendBuffer.begin() + toSend);
-                        tcp_output(tpcb);
-                    }
+    auto conn = self->engine->getConnection(connId);
+    if (conn) {
+        std::lock_guard<std::mutex> lock(conn->sendMutex);
+        if (!conn->sendBuffer.empty()) {
+            u16_t available = tcp_sndbuf(tpcb);
+            int toSend = (conn->sendBuffer.size() < available)
+                         ? (int)conn->sendBuffer.size() : available;
+            if (toSend > 0) {
+                err_t err = tcp_write(tpcb, conn->sendBuffer.data(),
+                                      (u16_t)toSend, TCP_WRITE_FLAG_COPY);
+                if (err == ERR_OK) {
+                    conn->sendBuffer.erase(conn->sendBuffer.begin(),
+                                           conn->sendBuffer.begin() + toSend);
+                    tcp_output(tpcb);
                 }
             }
         }
@@ -640,8 +691,13 @@ err_t LwipTunnel::tcpSentCb(void* arg, struct tcp_pcb* tpcb, u16_t len) {
 void LwipTunnel::udpRecvCb(void* arg, struct udp_pcb* pcb, struct pbuf* p,
                           const ip_addr_t* addr, u16_t port) {
     if (!p) return;
-
-    intptr_t connId = reinterpret_cast<intptr_t>(arg);
+    auto* ctx = static_cast<CallbackCtx*>(arg);
+    if (!ctx || !ctx->self) {
+        pbuf_free(p);
+        return;
+    }
+    LwipTunnel* self = ctx->self;
+    int connId = ctx->connId;
 
     char ipStr[64] = {0};
     if (addr) {
@@ -654,21 +710,23 @@ void LwipTunnel::udpRecvCb(void* arg, struct udp_pcb* pcb, struct pbuf* p,
 
     pbuf_free(p);
 
-    if (g_activeLwipTunnel && g_activeLwipTunnel->engine) {
-        g_activeLwipTunnel->engine->onLwipUdpReceived((int)connId, ipStr, (int)port, buffer.data(), (int)totalLen);
+    if (self->engine) {
+        self->engine->onLwipUdpReceived(connId, ipStr, (int)port, buffer.data(), (int)totalLen);
     }
 }
 
 void LwipTunnel::dnsFoundCb(const char* name, const ip_addr_t* ipaddr, void* callback_arg) {
-    if (!g_activeLwipTunnel) return;
-    std::lock_guard<std::recursive_mutex> lock(g_activeLwipTunnel->lwipMutex);
+    auto* ctx = static_cast<CallbackCtx*>(callback_arg);
+    if (!ctx || !ctx->self) return;
+    LwipTunnel* self = ctx->self;
+    int connId = ctx->connId;
 
-    intptr_t connId = reinterpret_cast<intptr_t>(callback_arg);
+    std::lock_guard<std::recursive_mutex> lock(self->lwipMutex);
 
     if (!ipaddr) {
-        LOGE("DNS resolution failed for %s (connId=%d)", name ? name : "?", (int)connId);
-        if (g_activeLwipTunnel->engine) {
-            auto conn = g_activeLwipTunnel->engine->getConnection((int)connId);
+        LOGE("DNS resolution failed for %s (connId=%d)", name ? name : "?", connId);
+        if (self->engine) {
+            auto conn = self->engine->getConnection(connId);
             if (conn && conn->tcp_pcb) {
                 struct tcp_pcb* pcb = static_cast<struct tcp_pcb*>(conn->tcp_pcb);
                 conn->tcp_pcb = nullptr;
@@ -678,26 +736,32 @@ void LwipTunnel::dnsFoundCb(const char* name, const ip_addr_t* ipaddr, void* cal
                 tcp_sent(pcb, nullptr);
                 tcp_abort(pcb);
             }
-            g_activeLwipTunnel->engine->onLwipError((int)connId, "DNS resolution failed");
+            self->engine->onLwipError(connId, "DNS resolution failed");
         }
+        self->unregisterCallbackCtx(connId);
         return;
     }
 
     char addrBuf[64];
     ipaddr_ntoa_r(ipaddr, addrBuf, sizeof(addrBuf));
-    LOGD("DNS resolved %s -> %s (connId=%d)", name ? name : "?", addrBuf, (int)connId);
+    LOGD("DNS resolved %s -> %s (connId=%d)", name ? name : "?", addrBuf, connId);
 
     /* Complete the TCP connection */
-    if (g_activeLwipTunnel && g_activeLwipTunnel->engine) {
-        auto conn = g_activeLwipTunnel->engine->getConnection((int)connId);
+    if (self->engine) {
+        auto conn = self->engine->getConnection(connId);
         if (conn && conn->tcp_pcb) {
             struct tcp_pcb* pcb = static_cast<struct tcp_pcb*>(conn->tcp_pcb);
             err_t err = tcp_connect(pcb, ipaddr, (u16_t)conn->port, tcpConnectedCb);
             if (err != ERR_OK) {
-                LOGE("tcp_connect after DNS failed: %d (connId=%d)", err, (int)connId);
-                tcp_abort(pcb);
+                LOGE("tcp_connect after DNS failed: %d (connId=%d)", err, connId);
                 conn->tcp_pcb = nullptr;
-                g_activeLwipTunnel->engine->onLwipError((int)connId, "Connection failed after DNS");
+                tcp_arg(pcb, nullptr);
+                tcp_recv(pcb, nullptr);
+                tcp_err(pcb, nullptr);
+                tcp_sent(pcb, nullptr);
+                tcp_abort(pcb);
+                self->engine->onLwipError(connId, "Connection failed after DNS");
+                self->unregisterCallbackCtx(connId);
             }
         }
     }
