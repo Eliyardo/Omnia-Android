@@ -24,14 +24,15 @@ sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1"
 ## 2. Architecture Overview
 
 Omnia is organized into clean, focused layers:
+- `com.eliyardo.omnia.dns`: Syntax-driven custom DNS endpoint parser (`DnsEndpoint.kt`), RFC 1035 wire codec (`DnsWireCodec.kt`), and zero-leak UDP/TCP/DoT/DoH resolver (`TunnelDnsResolver.kt`).
 - `com.eliyardo.omnia.tunnel`: Native OpenVPN 3 Core and lwIP userspace tunnel engine (`TunnelEngine.kt`).
-- `com.eliyardo.omnia.proxy`: High-performance SOCKS5 (`Socks5Server.kt`) and HTTP CONNECT (`HttpProxyServer.kt`) proxy servers.
+- `com.eliyardo.omnia.proxy`: Shared base (`ProxyServerBase.kt`), SOCKS5 (`Socks5Server.kt`), and HTTP CONNECT (`HttpProxyServer.kt`) proxy servers.
 - `com.eliyardo.omnia.profile`: OpenVPN profile parser (`OvpnParser.kt`) and encrypted profile storage (`ProfileManager.kt`).
 - `com.eliyardo.omnia.security`: Android Keystore-backed AES-256-GCM encryption (`KeystoreHelper.kt`).
-- `com.eliyardo.omnia.service`: Background service (`ProxyVpnService.kt`), connection session staging (`ConnectionSessionHolder.kt`), and notification/network helpers.
+- `com.eliyardo.omnia.service`: Background service (`ProxyVpnService.kt`), Quick Settings tile (`OmniaTileService.kt`), connection session staging (`ConnectionSessionHolder.kt`), and notification/network helpers.
 - `com.eliyardo.omnia.settings`: Reactive DataStore preferences (`AppSettings.kt`).
-- `com.eliyardo.omnia.ui`: Modern Jetpack Compose UI screens, dialogs, and components.
-- `app/src/main/cpp`: Native C++20 glue layer connecting OpenVPN 3 Core, lwIP, and JNI.
+- `com.eliyardo.omnia.ui`: Jetpack Compose UI screens, dialogs, and modular settings sections (`SettingsDnsSection.kt`, `SettingsProtocolSection.kt`, `SettingsProxySection.kt`, `SettingsComponents.kt`).
+- `app/src/main/cpp`: Native C++20 glue layer connecting OpenVPN 3 Core, lwIP (IPv4 userspace stack), the TUN DNS interception shim, and JNI.
 
 ---
 

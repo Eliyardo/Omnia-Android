@@ -44,7 +44,7 @@ Omnia-Android provides two independent networking modes:
 | **OpenVPN Profile Configurations** | High | **Critical** | High | AES-256-GCM encrypted; sanitized against CRLF and script directives on import. |
 | **Proxy Authentication Credentials** | High | **High** | Medium | Encrypted in Android DataStore preferences via Keystore-backed AES-256-GCM. |
 | **In-Flight Network Traffic** | **Critical** | **Critical** | High | Encrypted via OpenVPN TLS data channel (AES-GCM / ChaCha20-Poly1305). |
-| **DNS Queries** | High | **Critical** | High | Routed through tunnel in TUN mode; fallback to encrypted or strict upstream resolvers. |
+| **DNS Queries** | High | **Critical** | High | Routed strictly inside the tunnel in both modes (Plain UDP/TCP, DoT, or DoH with SNI/HTTPS verification; zero-leak bootstrapping via server-pushed DNS or plain UDP/TCP IP override). |
 
 ---
 
@@ -100,8 +100,8 @@ Omnia-Android provides two independent networking modes:
 ### 4.3. Malicious Profile Import & Command Injection
 - **Threat**: Untrusted `.ovpn` files containing malicious script directives (`up`, `down`, `script-security`) or CRLF line injection to execute commands or overwrite configurations.
 - **Mitigation**:
-  - `OvpnParser.kt` strips all executable script directives (`up`, `down`, `plugin`, `script-security`, `tls-verify`).
-  - Strict regex-based CRLF and XML-style block tag sanitization prevents directive injection during profile editing.
+  - `OvpnParser.kt` strips all executable script directives (`up`, `down`, `plugin`, `script-security`, `tls-verify`), enforces matching closing tags, and rejects unclosed inline blocks.
+  - Strict host regex, `VALID_PROTOCOLS` allowlist, CRLF stripping, and explicit rejection of inline `<auth-user-pass>` tags in credentials prevent directive injection during profile editing.
   - Profile configurations are capped at 1 MB to prevent memory exhaustion attacks.
 
 ### 4.4. Profile Tampering & Ciphertext Swapping
@@ -119,17 +119,19 @@ Omnia-Android provides two independent networking modes:
   - In SOCKS5 UDP associate mode, client UDP endpoint is locked via atomic `compareAndSet` on the first datagram, preventing local port hijacking.
 
 ### 4.6. DNS Leaks and Reconnection Gaps
-- **Threat**: DNS requests bypassing the VPN tunnel during network switches or re-connections.
+- **Threat**: DNS requests or DoH/DoT hostname lookups bypassing the VPN tunnel during bootstrap, network switches, or reconnections.
 - **Mitigation**:
-  - Enforced fallback DNS resolver (1.1.1.1) if profile specifies no DNS or resolvers fail.
-  - Seamless interface handover: the replacement VPN interface is established before closing the old interface, eliminating kill-switch gap windows.
+  - Custom DNS (Plain UDP/TCP, DoT, DoH) routes strictly through the tunnel in both Proxy Mode (`ProxyEngineTransport`) and TUN Mode (unprotected sockets + `198.18.0.53/32` C++ interception shim).
+  - DoH/DoT domain names are never passed to Android's system resolver (`InetAddress.getByName`); bootstrapping uses OpenVPN server-pushed DNS strictly inside the tunnel or a user-specified plain UDP/TCP IP override, and TLS enforces SNI + `HTTPS` hostname verification.
+  - Enforced fallback DNS resolver (`1.1.1.1`) if a TUN profile specifies no DNS and custom DNS is off.
+  - Seamless interface handover: the replacement VPN interface is established before closing the old interface, eliminating kill-switch gap windows while the service is running. *(Because `ProxyVpnService` returns `START_NOT_STICKY`, use Android Always-on VPN + lockdown mode for kill-switch persistence across OS process death.)*
 
 ### 4.7. Native Memory Corruption
 - **Threat**: Buffer overflows, integer overflows, or format string bugs in native C++ code.
 - **Mitigation**:
   - Built with modern compiler security flags: `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, `-fno-strict-overflow`.
   - Zero legacy unsafe C string functions (`strcpy`, `sprintf`, `gets`).
-  - Prebuilt OpenSSL binaries cryptographically pinned via SHA-256 digests and verified in CI.
+  - All 6 prebuilt static OpenSSL archives (`libcrypto.a`, `libssl.a` across 3 ABIs) are cryptographically pinned via SHA-256 digests and verified in CI.
 
 ---
 
@@ -142,4 +144,6 @@ Omnia-Android provides two independent networking modes:
 3. **Rooted Devices**:
    - On rooted devices, root users can inspect memory or bypass OS sandboxing boundaries. Android Keystore keys with hardware backing (TEE / StrongBox) mitigate key extraction even on compromised devices where hardware security modules are supported.
 4. **Network Security Config Scope**:
-   - `network_security_config.xml` (`cleartextTrafficPermitted="false"`) applies to Android/Java networking APIs. OpenVPN 3 Core uses native C++ POSIX sockets via Asio/OpenSSL, so the user-controlled `upstreamProxyAllowCleartext` option operates inside native code when explicitly enabled.
+   - `network_security_config.xml` (`cleartextTrafficPermitted="false"`) applies to Android/Java HTTP APIs. OpenVPN 3 Core uses native C++ POSIX sockets via Asio/OpenSSL, so the user-controlled `upstreamProxyAllowCleartext` option operates inside native code when explicitly enabled.
+5. **Vendored Native Stack Currency**:
+   - OpenSSL `3.1.8` reached EOL on 2025-03-14 (migration to OpenSSL `3.5 LTS` recommended), and lwIP is pinned at `2.2.0` (IPv4-only in Proxy Mode).
