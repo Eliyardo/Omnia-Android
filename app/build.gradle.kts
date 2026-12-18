@@ -68,6 +68,8 @@ android {
                     releaseKeyAlias = matching
                 }
             }
+        } catch (e: GradleException) {
+            throw e
         } catch (_: Exception) {
             // Silently fall back if keystore cannot be inspected
         }
