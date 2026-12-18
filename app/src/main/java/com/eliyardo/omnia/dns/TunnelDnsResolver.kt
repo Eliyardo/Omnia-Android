@@ -89,7 +89,10 @@ class DirectInTunnelTransport : TunnelDnsTransport {
             val respPkt = DatagramPacket(respBuf, respBuf.size)
             socket.receive(respPkt)
             respBuf.copyOf(respPkt.length)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (!cancelled.get()) {
+                Log.w("DirectDnsTransport", "UDP DNS failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
             null
         } finally {
             activeSockets.remove(socket)
@@ -116,7 +119,10 @@ class DirectInTunnelTransport : TunnelDnsTransport {
                 flush()
             }
             readTcpDnsMessage(socket.getInputStream())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (!cancelled.get()) {
+                Log.w("DirectDnsTransport", "TCP DNS failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
             null
         } finally {
             activeSockets.remove(socket)
@@ -157,7 +163,13 @@ class DirectInTunnelTransport : TunnelDnsTransport {
                 out.flush()
             }
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG) Log.d("DirectDnsTransport", "TLS DNS error to $connectIp:$port ($sniHost): ${e.message}")
+            if (!cancelled.get()) {
+                if (BuildConfig.DEBUG) {
+                    Log.w("DirectDnsTransport", "TLS DNS error to $connectIp:$port ($sniHost): ${e.javaClass.simpleName}: ${e.message}")
+                } else {
+                    Log.w("DirectDnsTransport", "TLS DNS error: ${e.javaClass.simpleName}: ${e.message}")
+                }
+            }
             null
         } finally {
             sslSocket?.let {
@@ -202,7 +214,8 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
             val sent = engine.sendUdpData(connId, host, port, query, 0, query.size)
             if (sent < 0) return null
             future.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("ProxyDnsTransport", "UDP DNS failed: ${e.javaClass.simpleName}: ${e.message}")
             null
         } finally {
             engine.closeUdpConnection(connId)
@@ -254,7 +267,8 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
             val framed = frameTcpQuery(query)
             if (engine.sendData(connId, framed, 0, framed.size) < 0) return null
             responseFuture.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("ProxyDnsTransport", "TCP DNS failed: ${e.javaClass.simpleName}: ${e.message}")
             null
         } finally {
             engine.closeConnection(connId)
@@ -378,7 +392,11 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
                 }
             }
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG) Log.d("ProxyDnsTransport", "TLS DNS error to $connectIp:$port ($sniHost): ${e.message}")
+            if (BuildConfig.DEBUG) {
+                Log.w("ProxyDnsTransport", "TLS DNS error to $connectIp:$port ($sniHost): ${e.javaClass.simpleName}: ${e.message}")
+            } else {
+                Log.w("ProxyDnsTransport", "TLS DNS error: ${e.javaClass.simpleName}: ${e.message}")
+            }
             null
         } finally {
             closed.set(true)
@@ -633,7 +651,7 @@ class TunnelDnsResolver(
         }
 
         if (bootstrapTargets.isEmpty()) {
-            if (BuildConfig.DEBUG) Log.w(TAG, "No bootstrap DNS available yet to resolve $domain")
+            Log.w(TAG, "No bootstrap DNS available yet to resolve custom DoH/DoT resolver")
             return null
         }
 
@@ -680,7 +698,10 @@ class TunnelDnsResolver(
         val lines = headerText.split("\r\n")
         val statusLine = lines.firstOrNull() ?: return null
         val parts = statusLine.split(' ')
-        if (parts.size < 2 || parts[1] != "200") return null
+        if (parts.size < 2 || parts[1] != "200") {
+            Log.w(TAG, "DoH HTTP response rejected with status=${parts.getOrNull(1)}")
+            return null
+        }
 
         var contentLength = -1
         var chunked = false

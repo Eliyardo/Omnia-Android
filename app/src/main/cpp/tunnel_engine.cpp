@@ -604,13 +604,53 @@ namespace {
         return static_cast<uint16_t>(~sum);
     }
 
+    uint16_t computeIpv4UdpChecksum(const uint8_t* pkt, size_t ihl, size_t udpLen) {
+        uint32_t sum = 0;
+        // IPv4 pseudo-header: src IP (4), dst IP (4), zero + proto 17, UDP length (2)
+        for (size_t i = 12; i < 20; i += 2) {
+            sum += (static_cast<uint32_t>(pkt[i]) << 8) | pkt[i + 1];
+        }
+        sum += 17; // Protocol: UDP
+        sum += static_cast<uint32_t>(udpLen);
+
+        // UDP header + payload (checksum field at ihl+6..ihl+7 must be 0)
+        const uint8_t* udp = pkt + ihl;
+        for (size_t i = 0; i + 1 < udpLen; i += 2) {
+            sum += (static_cast<uint32_t>(udp[i]) << 8) | udp[i + 1];
+        }
+        if (udpLen & 1) {
+            sum += static_cast<uint32_t>(udp[udpLen - 1]) << 8;
+        }
+        while (sum >> 16) {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        uint16_t result = static_cast<uint16_t>(~sum);
+        // RFC 768: 0x0000 means "no checksum"; transmit 0xFFFF instead
+        return result == 0 ? 0xFFFF : result;
+    }
+
+    void writeTunPacket(int fd, const uint8_t* data, size_t len, const char* label) {
+        ssize_t written;
+        do {
+            written = write(fd, data, len);
+        } while (written < 0 && errno == EINTR);
+        if (written < 0) {
+            LOGE("TUN DNS shim write failed (%s, len=%zu): %s (errno=%d)",
+                 label, len, strerror(errno), errno);
+        } else if (static_cast<size_t>(written) != len) {
+            __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
+                                "TUN DNS shim partial write (%s): %zd/%zu bytes",
+                                label, written, len);
+        }
+    }
+
     bool isInterceptedDnsPacket(const uint8_t* pkt, ssize_t len, size_t& payloadOffset, size_t& payloadLen) {
         if (len < 28) return false;
         uint8_t version = pkt[0] >> 4;
         if (version != 4) return false;
         size_t ihl = (pkt[0] & 0x0F) * 4;
         if (ihl < 20 || len < static_cast<ssize_t>(ihl + 8)) return false;
-        if ((pkt[6] & 0x1F) != 0 || pkt[7] != 0) return false; // Ignore IPv4 fragments
+        if ((pkt[6] & 0x3F) != 0 || pkt[7] != 0) return false; // Ignore IPv4 fragments (MF or offset)
         if (pkt[9] != 17) return false; // UDP
         if (memcmp(pkt + 16, kTunDnsInterceptIp, 4) != 0) return false;
         uint16_t dstPort = (static_cast<uint16_t>(pkt[ihl + 2]) << 8) | pkt[ihl + 3];
@@ -649,7 +689,7 @@ namespace {
         out[10] = static_cast<uint8_t>((ipSum >> 8) & 0xFF);
         out[11] = static_cast<uint8_t>(ipSum & 0xFF);
 
-        // UDP header (checksum 0 is valid in IPv4)
+        // UDP header with RFC 768 pseudo-header checksum (never transmit 0)
         out[20] = static_cast<uint8_t>((dstPort >> 8) & 0xFF);
         out[21] = static_cast<uint8_t>(dstPort & 0xFF);
         out[22] = static_cast<uint8_t>((srcPort >> 8) & 0xFF);
@@ -659,6 +699,10 @@ namespace {
         out[26] = 0; out[27] = 0;
 
         memcpy(out.data() + 28, dnsResp.data(), dnsResp.size());
+
+        uint16_t udpSum = computeIpv4UdpChecksum(out.data(), ihl, udpLen);
+        out[26] = static_cast<uint8_t>((udpSum >> 8) & 0xFF);
+        out[27] = static_cast<uint8_t>(udpSum & 0xFF);
         return out;
     }
 }
@@ -766,14 +810,19 @@ void TunnelEngine::handleInterceptedDnsPacket(const std::vector<uint8_t>& packet
         return;
     }
     auto resp = callbacks.tunDnsQuery(packet.data() + payloadOffset, static_cast<int>(payloadLen));
-    if (resp.empty() || !dnsShimRunning.load()) return;
+    if (resp.empty()) {
+        __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
+                            "TUN DNS query returned empty response (queryLen=%zu)", payloadLen);
+        return;
+    }
+    if (!dnsShimRunning.load()) return;
 
     auto replyPkt = buildIpv4UdpReply(packet, resp);
     if (replyPkt.empty() || !dnsShimRunning.load()) return;
 
     std::lock_guard<std::mutex> wlock(tunWriteMutex);
     if (dnsShimRunning.load() && tunRealFd == realFd) {
-        (void)write(realFd, replyPkt.data(), replyPkt.size());
+        writeTunPacket(realFd, replyPkt.data(), replyPkt.size(), "dns-reply");
     }
 }
 
@@ -798,6 +847,10 @@ void TunnelEngine::dnsShimLoop(int realFd, int shimFd) {
 
         if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
             if (pfds[0].revents & (POLLERR | POLLHUP)) {
+                if (dnsShimRunning.load() && running.load()) {
+                    __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
+                                        "TUN DNS shim realFd poll event=0x%x; exiting", pfds[0].revents);
+                }
                 break;
             }
             ssize_t n = read(realFd, buf.data(), buf.size());
@@ -809,28 +862,42 @@ void TunnelEngine::dnsShimLoop(int realFd, int shimFd) {
                         std::lock_guard<std::mutex> qlock(dnsQueueMutex);
                         if (dnsJobQueue.size() < kMaxQueuedTunDnsQueries) {
                             dnsJobQueue.emplace_back(realFd, std::move(pktCopy));
+                        } else {
+                            __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
+                                                "TUN DNS query queue full (%zu); dropping packet",
+                                                kMaxQueuedTunDnsQueries);
                         }
                     }
                     dnsQueueCv.notify_one();
                 } else {
-                    (void)write(shimFd, buf.data(), static_cast<size_t>(n));
+                    writeTunPacket(shimFd, buf.data(), static_cast<size_t>(n), "real->core");
                 }
             } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                if (dnsShimRunning.load() && running.load()) {
+                    LOGE("TUN DNS shim read(realFd) failed: %s (errno=%d)", strerror(errno), errno);
+                }
                 break;
             }
         }
 
         if (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) {
             if (pfds[1].revents & (POLLERR | POLLHUP)) {
+                if (dnsShimRunning.load() && running.load()) {
+                    __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
+                                        "TUN DNS shim shimFd poll event=0x%x; exiting", pfds[1].revents);
+                }
                 break;
             }
             ssize_t n = read(shimFd, buf.data(), buf.size());
             if (n > 0) {
                 std::lock_guard<std::mutex> wlock(tunWriteMutex);
                 if (dnsShimRunning.load() && tunRealFd == realFd) {
-                    (void)write(realFd, buf.data(), static_cast<size_t>(n));
+                    writeTunPacket(realFd, buf.data(), static_cast<size_t>(n), "core->real");
                 }
             } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                if (dnsShimRunning.load() && running.load()) {
+                    LOGE("TUN DNS shim read(shimFd) failed: %s (errno=%d)", strerror(errno), errno);
+                }
                 break;
             }
         }

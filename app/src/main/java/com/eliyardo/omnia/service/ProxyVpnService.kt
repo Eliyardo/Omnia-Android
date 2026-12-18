@@ -127,6 +127,7 @@ class ProxyVpnService : VpnService() {
     @Volatile private var activeTunDnsResolver: TunnelDnsResolver? = null
     @Volatile private var activeProxyDnsResolver: TunnelDnsResolver? = null
     @Volatile private var activeTunInterceptEnabled: Boolean = false
+    @Volatile private var isInternalReconnect: Boolean = false
     @Volatile private var initialDnsLoaded: Boolean = false
     @Volatile private var cachedSplitTunnelEnabled: Boolean = false
     @Volatile private var cachedSplitTunnelMode: String = AppSettings.SPLIT_TUNNEL_ALLOWLIST
@@ -213,7 +214,13 @@ class ProxyVpnService : VpnService() {
             activeProxyDnsResolver?.updateServerPushedDns(list)
         }
         tunnelEngine.onTunDnsQueryCallback = { query ->
-            activeTunDnsResolver?.forwardRawQuery(query)
+            val resolver = activeTunDnsResolver
+            if (resolver == null) {
+                Log.w(TAG, "TUN DNS query received but activeTunDnsResolver is null")
+                null
+            } else {
+                resolver.forwardRawQuery(query)
+            }
         }
     }
 
@@ -267,6 +274,7 @@ class ProxyVpnService : VpnService() {
                     updateNotification(state, tunnelEngine.stats.value)
                     when (state) {
                         is TunnelState.Connected -> {
+                            isInternalReconnect = false
                             reconnectAttempts = 0
                             val isProxyMode = cachedTunnelMode == AppSettings.TUNNEL_MODE_PROXY
                             if (isProxyMode) {
@@ -280,6 +288,7 @@ class ProxyVpnService : VpnService() {
                             stopProxyServers()
                         }
                         is TunnelState.Error -> {
+                            isInternalReconnect = false
                             stopProxyServers()
                             handleError(state)
                         }
@@ -580,15 +589,27 @@ class ProxyVpnService : VpnService() {
             // Per-App Split Tunneling
             if (cachedSplitTunnelEnabled && cachedSplitTunnelApps.isNotEmpty()) {
                 if (cachedSplitTunnelMode == AppSettings.SPLIT_TUNNEL_ALLOWLIST) {
-                    for (pkg in cachedSplitTunnelApps) {
+                    val allowedApps = if (activeDnsConfig != null) {
+                        cachedSplitTunnelApps + packageName
+                    } else {
+                        cachedSplitTunnelApps
+                    }
+                    for (pkg in allowedApps) {
                         try {
                             builder.addAllowedApplication(pkg)
                         } catch (e: Exception) {
                             Log.w(TAG, "Could not add allowed app $pkg", e)
                         }
                     }
+                    if (activeDnsConfig != null && !cachedSplitTunnelApps.contains(packageName)) {
+                        Log.w(TAG, "Included $packageName in allowlist so custom DNS traffic routes through tun0")
+                    }
                 } else {
                     for (pkg in cachedSplitTunnelApps) {
+                        if (activeDnsConfig != null && pkg == packageName) {
+                            Log.w(TAG, "Ignoring bypass of $packageName while custom DNS is active to prevent DNS leak")
+                            continue
+                        }
                         try {
                             builder.addDisallowedApplication(pkg)
                         } catch (e: Exception) {
@@ -605,6 +626,7 @@ class ProxyVpnService : VpnService() {
                 return -1
             }
             vpnInterface = pfd
+            isInternalReconnect = false
             try { oldInterface?.close() } catch (_: Exception) {}
             val dupPfd = pfd.dup()
             val fd = dupPfd?.detachFd() ?: -1
@@ -753,7 +775,8 @@ class ProxyVpnService : VpnService() {
             val upstreamProxyUser = if (upstreamProxyEnabled) settings.upstreamProxyUsername.first() else ""
             val upstreamProxyPass = if (upstreamProxyEnabled) settings.upstreamProxyPassword.first() else ""
             val upstreamProxyCleartext = settings.upstreamProxyAllowCleartext.first()
-            withContext(Dispatchers.IO) {
+            isInternalReconnect = true
+            val started = withContext(Dispatchers.IO) {
                 tunnelEngine.connect(
                     profileContent = targetContent,
                     username = lastUsername,
@@ -772,6 +795,9 @@ class ProxyVpnService : VpnService() {
                     upstreamProxyAllowCleartext = upstreamProxyCleartext,
                     interceptDns = shouldIntercept
                 )
+            }
+            if (!started) {
+                isInternalReconnect = false
             }
         }
     }
@@ -792,6 +818,7 @@ class ProxyVpnService : VpnService() {
 
     fun disconnect() {
         isUserInitiatedDisconnect = true
+        isInternalReconnect = false
         isKillSwitchBlocking = false
         connectJob?.cancel()
         connectJob = null
@@ -1108,6 +1135,10 @@ class ProxyVpnService : VpnService() {
 
             // Manage interface teardown and notification on Disconnected or Error states
             if (state is TunnelState.Disconnected) {
+                if (isInternalReconnect && !isUserInitiatedDisconnect) {
+                    // Keep vpnInterface and foreground service alive while re-establishing tun0 for DNS mode switch
+                    return
+                }
                 if (isKillSwitchBlocking && !isUserInitiatedDisconnect) {
                     // OpenVPN 3 core emits Disconnected after Error; keep kill-switch block intact (Claude N5)
                     val errorNotification = createNotification(
@@ -1188,6 +1219,7 @@ class ProxyVpnService : VpnService() {
         activeTunDnsResolver?.cancel()
         activeTunDnsResolver = null
         activeTunInterceptEnabled = false
+        isInternalReconnect = false
         cachedServerPushedDns = emptyList()
         _proxyState.value = ProxyState()
         lastProfileId = null

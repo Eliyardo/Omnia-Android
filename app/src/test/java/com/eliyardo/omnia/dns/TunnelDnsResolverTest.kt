@@ -281,4 +281,93 @@ class TunnelDnsResolverTest {
         assertEquals(listOf("1.0.0.1" to 5353), transport.tcpCalls)
         assertTrue(transport.udpCalls.isEmpty())
     }
+
+    @Test
+    fun directTransport_loopbackUdpAndTcpRoundTrip() {
+        val udpServer = java.net.DatagramSocket(0, InetAddress.getLoopbackAddress())
+        val udpThread = Thread {
+            try {
+                val buf = ByteArray(1024)
+                val pkt = java.net.DatagramPacket(buf, buf.size)
+                udpServer.receive(pkt)
+                val q = buf.copyOf(pkt.length)
+                val resp = buildAResponse(q, "9.9.9.9")
+                udpServer.send(java.net.DatagramPacket(resp, resp.size, pkt.address, pkt.port))
+            } catch (_: Exception) {}
+        }.apply { start() }
+
+        val tcpServer = java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val tcpThread = Thread {
+            try {
+                tcpServer.accept().use { s ->
+                    val q = readTcpDnsMessage(s.getInputStream()) ?: return@use
+                    val resp = frameTcpQuery(buildAResponse(q, "149.112.112.112"))
+                    s.getOutputStream().write(resp)
+                    s.getOutputStream().flush()
+                }
+            } catch (_: Exception) {}
+        }.apply { start() }
+
+        try {
+            val transport = DirectInTunnelTransport()
+            val q = DnsWireCodec.buildQuery("quad9.test", DnsWireCodec.TYPE_A, txId = 0x1357)
+
+            val udpCfg = DnsConfig(
+                protocol = DnsProtocol.UDP,
+                primary = DnsEndpoint.parseAuto("127.0.0.1:${udpServer.localPort}")!!
+            )
+            val udpResp = TunnelDnsResolver(udpCfg, transport, timeoutMs = 2000).forwardRawQuery(q)
+            assertNotNull("DirectInTunnelTransport UDP loopback should succeed", udpResp)
+            assertEquals(listOf("9.9.9.9"), DnsWireCodec.parseResponse(udpResp!!, expectedTxId = 0x1357)!!.addresses)
+
+            val tcpCfg = DnsConfig(
+                protocol = DnsProtocol.TCP,
+                primary = DnsEndpoint.parseAuto("tcp://127.0.0.1:${tcpServer.localPort}")!!
+            )
+            val tcpResp = TunnelDnsResolver(tcpCfg, transport, timeoutMs = 2000).forwardRawQuery(q)
+            assertNotNull("DirectInTunnelTransport TCP loopback should succeed", tcpResp)
+            assertEquals(listOf("149.112.112.112"), DnsWireCodec.parseResponse(tcpResp!!, expectedTxId = 0x1357)!!.addresses)
+        } finally {
+            udpServer.close()
+            tcpServer.close()
+            udpThread.join(1000)
+            tcpThread.join(1000)
+        }
+    }
+
+    @Test
+    fun quad9UserConfigs_parseCorrectly() {
+        val plain = com.eliyardo.omnia.settings.AppSettings.resolveCustomDnsConfig(
+            provider = com.eliyardo.omnia.settings.AppSettings.DNS_PROVIDER_CUSTOM,
+            customPrimary = "9.9.9.9",
+            customSecondary = "149.112.112.112"
+        )
+        assertNotNull(plain)
+        assertEquals(DnsProtocol.UDP, plain!!.primary.protocol)
+        assertEquals("9.9.9.9", plain.primary.host)
+        assertEquals(53, plain.primary.port)
+        assertEquals("149.112.112.112", plain.secondary!!.host)
+
+        val dohIp = com.eliyardo.omnia.settings.AppSettings.resolveCustomDnsConfig(
+            provider = com.eliyardo.omnia.settings.AppSettings.DNS_PROVIDER_CUSTOM,
+            customPrimary = "https://9.9.9.9/dns-query",
+            customSecondary = "https://149.112.112.112/dns-query"
+        )
+        assertNotNull(dohIp)
+        assertEquals(DnsProtocol.DOH, dohIp!!.primary.protocol)
+        assertEquals(true, dohIp.primary.isIpLiteral)
+        assertEquals("/dns-query", dohIp.primary.path)
+
+        val dohDomain = com.eliyardo.omnia.settings.AppSettings.resolveCustomDnsConfig(
+            provider = com.eliyardo.omnia.settings.AppSettings.DNS_PROVIDER_CUSTOM,
+            customPrimary = "https://dns.quad9.net/dns-query",
+            customSecondary = "",
+            bootstrapRaw = "9.9.9.9"
+        )
+        assertNotNull(dohDomain)
+        assertEquals(DnsProtocol.DOH, dohDomain!!.primary.protocol)
+        assertEquals(false, dohDomain.primary.isIpLiteral)
+        assertEquals("9.9.9.9", dohDomain.bootstrapEndpoint!!.host)
+        assertEquals(DnsProtocol.UDP, dohDomain.bootstrapEndpoint!!.protocol)
+    }
 }
