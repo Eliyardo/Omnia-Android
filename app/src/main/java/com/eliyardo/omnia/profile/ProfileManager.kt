@@ -29,6 +29,7 @@ class ProfileManager(private val context: Context) {
         private const val MAX_PROFILE_BYTES = 1024 * 1024 // 1 MB cap to prevent OOM
         private val AUTH_USER_PASS_TAG_REGEX = "(?i)</?auth-user-pass>".toRegex()
         private val VALID_HOST_REGEX = Regex("^[a-zA-Z0-9._:\\[\\]-]+$")
+        private val VALID_PROTOCOLS = setOf("udp", "tcp", "udp4", "tcp4", "udp6", "tcp6", "udp-client", "tcp-client")
 
         @Volatile
         private var instance: ProfileManager? = null
@@ -53,6 +54,9 @@ class ProfileManager(private val context: Context) {
                 throw IllegalArgumentException("Invalid server hostname or IP address")
             }
             val safeProto = proto.trim().replace("\r", "").replace("\n", "").lowercase()
+            if (safeProto.isNotBlank() && safeProto !in VALID_PROTOCOLS) {
+                throw IllegalArgumentException("Invalid protocol: $safeProto")
+            }
             val safeUsername = username?.trim()?.replace("\r", "")?.replace("\n", "")
             val safePassword = password?.replace("\r", "")?.replace("\n", "")
             if (safeUsername != null && AUTH_USER_PASS_TAG_REGEX.containsMatchIn(safeUsername)) {
@@ -332,9 +336,10 @@ class ProfileManager(private val context: Context) {
         // Save encrypted profile content at rest (fails closed)
         writeEncryptedProfile(profile.id, profile.rawContent)
 
-        // Save metadata
+        // Save metadata (strip newlines so line-delimited .meta cannot be corrupted)
+        val safeName = profile.name.replace("\r", "").replace("\n", " ").trim().ifEmpty { "Profile" }
         val metaFile = File(profilesDir, "${profile.id}.meta")
-        metaFile.writeText("${profile.name}\n${profile.importedAt}")
+        metaFile.writeText("$safeName\n${profile.importedAt}")
     }
 
     private fun writeEncryptedProfile(id: String, content: String) {
@@ -509,9 +514,10 @@ class ProfileManager(private val context: Context) {
             }
 
             val existing = _profiles.value.find { it.id == id }
+            val safeName = newName.replace("\r", "").replace("\n", " ").trim().ifEmpty { existing?.name ?: "Profile" }
             val updatedProfile = profile.copy(
                 id = id,
-                name = newName,
+                name = safeName,
                 importedAt = existing?.importedAt ?: System.currentTimeMillis()
             )
             try {

@@ -1,6 +1,7 @@
 package com.eliyardo.omnia.proxy
 
 import android.util.Log
+import com.eliyardo.omnia.BuildConfig
 import com.eliyardo.omnia.settings.AppSettings
 import com.eliyardo.omnia.tunnel.TunnelEngine
 import kotlinx.coroutines.*
@@ -155,7 +156,7 @@ class HttpProxyServer(
             return
         }
 
-        Log.d(tag, "CONNECT $host:$port")
+        if (BuildConfig.DEBUG) Log.d(tag, "CONNECT $host:$port")
 
         val resolvedHost = resolveTargetHost(host) ?: run {
             sendErrorResponse(clientOutput, 502, "Bad Gateway - DNS resolution failed")
@@ -222,7 +223,7 @@ class HttpProxyServer(
         val rawPath = uri.rawPath
         val path = (if (rawPath.isNullOrEmpty()) "/" else rawPath) + (if (uri.rawQuery != null) "?${uri.rawQuery}" else "")
 
-        Log.d(tag, "HTTP $method $host:$port")
+        if (BuildConfig.DEBUG) Log.d(tag, "HTTP $method $host:$port")
 
         val resolvedHost = resolveTargetHost(host) ?: run {
             sendErrorResponse(clientOutput, 502, "Bad Gateway - DNS resolution failed")

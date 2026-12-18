@@ -95,7 +95,12 @@ class OvpnParser {
             }
 
             if (trimmed.startsWith("</")) {
+                val closeTag = trimmed.removePrefix("</").removeSuffix(">").trim().lowercase()
                 sanitizedLines.add(line)
+                if (!inInlineBlock || closeTag != currentInlineTag) {
+                    warnings.add("Unexpected or mismatched closing tag '</$closeTag>'")
+                    continue
+                }
                 if (currentInlineTag == "auth-user-pass") {
                     if (inlineAuthLines.isNotEmpty()) {
                         inlineUsername = inlineAuthLines.getOrNull(0)
@@ -205,14 +210,15 @@ class OvpnParser {
                 "mute" -> { /* passed through */ }
                 "sndbuf", "rcvbuf" -> { /* passed through */ }
                 else -> {
-                    if (directive in UNSUPPORTED_DIRECTIVES) {
-                        unsupported.add(directive)
-                        warnings.add("Directive '$directive' is unsupported and will be ignored")
-                    } else if (directive in IGNORED_FOR_PROXY_MODE) {
+                    if (directive in IGNORED_FOR_PROXY_MODE) {
                         // Not an error - silently ignored in proxy-only mode
                     }
                 }
             }
+        }
+
+        if (inInlineBlock) {
+            errors.add("Unclosed inline block '<$currentInlineTag>'")
         }
 
         // Validation

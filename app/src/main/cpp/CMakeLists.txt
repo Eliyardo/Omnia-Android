@@ -52,21 +52,10 @@ set(LWIP_SOURCES
     ${LWIP_DIR}/core/tcp_out.c
     ${LWIP_DIR}/core/timeouts.c
     ${LWIP_DIR}/core/udp.c
-    ${LWIP_DIR}/core/ipv4/autoip.c
-    ${LWIP_DIR}/core/ipv4/dhcp.c
     ${LWIP_DIR}/core/ipv4/icmp.c
-    ${LWIP_DIR}/core/ipv4/igmp.c
     ${LWIP_DIR}/core/ipv4/ip4.c
     ${LWIP_DIR}/core/ipv4/ip4_addr.c
     ${LWIP_DIR}/core/ipv4/ip4_frag.c
-    ${LWIP_DIR}/core/ipv6/dhcp6.c
-    ${LWIP_DIR}/core/ipv6/icmp6.c
-    ${LWIP_DIR}/core/ipv6/inet6.c
-    ${LWIP_DIR}/core/ipv6/ip6.c
-    ${LWIP_DIR}/core/ipv6/ip6_addr.c
-    ${LWIP_DIR}/core/ipv6/ip6_frag.c
-    ${LWIP_DIR}/core/ipv6/mld6.c
-    ${LWIP_DIR}/core/ipv6/nd6.c
 )
 
 # ============================================================

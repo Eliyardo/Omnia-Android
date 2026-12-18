@@ -47,6 +47,35 @@ data class DnsEndpoint(
 
         fun isValidDomain(host: String): Boolean = VALID_DOMAIN_REGEX.matches(host)
 
+        fun parseAuto(rawInput: String): DnsEndpoint? {
+            val raw = rawInput.trim()
+            if (raw.isEmpty()) return null
+            if (raw.any { it.isWhitespace() || it.code < 0x20 }) return null
+
+            return when {
+                raw.startsWith("https://", ignoreCase = true) -> parse(raw, DnsProtocol.DOH)
+                raw.startsWith("dot://", ignoreCase = true) -> parse("tls://" + raw.substring(6), DnsProtocol.DOT)
+                raw.startsWith("tls://", ignoreCase = true) -> parse(raw, DnsProtocol.DOT)
+                raw.startsWith("tcp://", ignoreCase = true) -> parse(raw, DnsProtocol.TCP)
+                raw.startsWith("udp://", ignoreCase = true) -> parse(raw, DnsProtocol.UDP)
+                raw.contains("://") -> null
+                else -> {
+                    // No scheme: IP literal -> Plain UDP, domain name -> DoT
+                    val udpAttempt = parse(raw, DnsProtocol.UDP)
+                    if (udpAttempt != null) udpAttempt else parse(raw, DnsProtocol.DOT)
+                }
+            }
+        }
+
+        fun parseBootstrapAuto(rawInput: String): DnsEndpoint? {
+            val endpoint = parseAuto(rawInput) ?: return null
+            return if ((endpoint.protocol == DnsProtocol.UDP || endpoint.protocol == DnsProtocol.TCP) && endpoint.isIpLiteral) {
+                endpoint
+            } else {
+                null
+            }
+        }
+
         fun parse(rawInput: String, protocol: DnsProtocol): DnsEndpoint? {
             val raw = rawInput.trim()
             if (raw.isEmpty()) return null
@@ -58,6 +87,10 @@ data class DnsEndpoint(
                 working.startsWith("https://", ignoreCase = true) -> {
                     if (protocol != DnsProtocol.DOH) return null
                     working = working.substring(8)
+                }
+                working.startsWith("dot://", ignoreCase = true) -> {
+                    if (protocol != DnsProtocol.DOT) return null
+                    working = working.substring(6)
                 }
                 working.startsWith("tls://", ignoreCase = true) -> {
                     if (protocol != DnsProtocol.DOT) return null

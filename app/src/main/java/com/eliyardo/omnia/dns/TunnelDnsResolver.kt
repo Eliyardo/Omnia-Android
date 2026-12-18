@@ -13,6 +13,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SNIHostName
@@ -31,8 +32,8 @@ data class DnsConfig(
     val bootstrapEndpoint: DnsEndpoint? = null
 ) {
     val requiresBootstrap: Boolean
-        get() = (protocol == DnsProtocol.DOH || protocol == DnsProtocol.DOT) &&
-            (!primary.isIpLiteral || (secondary != null && !secondary.isIpLiteral))
+        get() = ((primary.protocol == DnsProtocol.DOH || primary.protocol == DnsProtocol.DOT) && !primary.isIpLiteral) ||
+            (secondary != null && (secondary.protocol == DnsProtocol.DOH || secondary.protocol == DnsProtocol.DOT) && !secondary.isIpLiteral)
 }
 
 /**
@@ -51,6 +52,7 @@ interface TunnelDnsTransport {
         timeoutMs: Int,
         session: (input: InputStream, write: (ByteArray) -> Unit) -> ByteArray?
     ): ByteArray?
+    fun cancelAll() {}
 }
 
 /**
@@ -59,45 +61,66 @@ interface TunnelDnsTransport {
  * strictly inside the active tun0 OpenVPN tunnel.
  */
 class DirectInTunnelTransport : TunnelDnsTransport {
+    private val activeSockets = ConcurrentHashMap.newKeySet<java.io.Closeable>()
+    private val cancelled = AtomicBoolean(false)
+
+    override fun cancelAll() {
+        cancelled.set(true)
+        for (s in activeSockets) {
+            try { s.close() } catch (_: Exception) {}
+        }
+        activeSockets.clear()
+    }
+
     override fun exchangeUdp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? {
+        if (cancelled.get()) return null
         val addr = try {
             InetAddress.getByName(host) // host is guaranteed to be an IP literal (no DNS leak)
         } catch (_: Exception) {
             return null
         }
+        val socket = try { DatagramSocket() } catch (_: Exception) { return null }
+        activeSockets.add(socket)
         return try {
-            DatagramSocket().use { socket ->
-                socket.soTimeout = timeoutMs
-                socket.send(DatagramPacket(query, query.size, addr, port))
-                val respBuf = ByteArray(4096)
-                val respPkt = DatagramPacket(respBuf, respBuf.size)
-                socket.receive(respPkt)
-                respBuf.copyOf(respPkt.length)
-            }
+            if (cancelled.get()) return null
+            socket.soTimeout = timeoutMs
+            socket.send(DatagramPacket(query, query.size, addr, port))
+            val respBuf = ByteArray(4096)
+            val respPkt = DatagramPacket(respBuf, respBuf.size)
+            socket.receive(respPkt)
+            respBuf.copyOf(respPkt.length)
         } catch (_: Exception) {
             null
+        } finally {
+            activeSockets.remove(socket)
+            try { socket.close() } catch (_: Exception) {}
         }
     }
 
     override fun exchangeTcp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? {
+        if (cancelled.get()) return null
         val addr = try {
             InetAddress.getByName(host) // IP literal only
         } catch (_: Exception) {
             return null
         }
+        val socket = Socket()
+        activeSockets.add(socket)
         return try {
-            Socket().use { socket ->
-                socket.soTimeout = timeoutMs
-                socket.connect(InetSocketAddress(addr, port), timeoutMs)
-                val framed = frameTcpQuery(query)
-                socket.getOutputStream().apply {
-                    write(framed)
-                    flush()
-                }
-                readTcpDnsMessage(socket.getInputStream())
+            if (cancelled.get()) return null
+            socket.soTimeout = timeoutMs
+            socket.connect(InetSocketAddress(addr, port), timeoutMs)
+            val framed = frameTcpQuery(query)
+            socket.getOutputStream().apply {
+                write(framed)
+                flush()
             }
+            readTcpDnsMessage(socket.getInputStream())
         } catch (_: Exception) {
             null
+        } finally {
+            activeSockets.remove(socket)
+            try { socket.close() } catch (_: Exception) {}
         }
     }
 
@@ -109,6 +132,7 @@ class DirectInTunnelTransport : TunnelDnsTransport {
         timeoutMs: Int,
         session: (input: InputStream, write: (ByteArray) -> Unit) -> ByteArray?
     ): ByteArray? {
+        if (cancelled.get()) return null
         val addr = try {
             InetAddress.getByName(connectIp) // IP literal only
         } catch (_: Exception) {
@@ -116,23 +140,32 @@ class DirectInTunnelTransport : TunnelDnsTransport {
         }
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val rawSocket = Socket()
+        var sslSocket: SSLSocket? = null
+        activeSockets.add(rawSocket)
         return try {
+            if (cancelled.get()) return null
             rawSocket.soTimeout = timeoutMs
             rawSocket.connect(InetSocketAddress(addr, port), timeoutMs)
-            val sslSocket = factory.createSocket(rawSocket, sniHost, port, true) as SSLSocket
-            sslSocket.use { tls ->
-                configureTlsSocket(tls, sniHost, isIpLiteral, timeoutMs)
-                tls.startHandshake()
-                val out = tls.getOutputStream()
-                session(tls.getInputStream()) { bytes ->
-                    out.write(bytes)
-                    out.flush()
-                }
+            val tls = factory.createSocket(rawSocket, sniHost, port, true) as SSLSocket
+            sslSocket = tls
+            activeSockets.add(tls)
+            configureTlsSocket(tls, sniHost, isIpLiteral, timeoutMs)
+            tls.startHandshake()
+            val out = tls.getOutputStream()
+            session(tls.getInputStream()) { bytes ->
+                out.write(bytes)
+                out.flush()
             }
         } catch (e: Exception) {
             if (BuildConfig.DEBUG) Log.d("DirectDnsTransport", "TLS DNS error to $connectIp:$port ($sniHost): ${e.message}")
-            try { rawSocket.close() } catch (_: Exception) {}
             null
+        } finally {
+            sslSocket?.let {
+                activeSockets.remove(it)
+                try { it.close() } catch (_: Exception) {}
+            }
+            activeSockets.remove(rawSocket)
+            try { rawSocket.close() } catch (_: Exception) {}
         }
     }
 }
@@ -243,7 +276,9 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
         var accepted: Socket? = null
         var clientRaw: Socket? = null
         var tunnelConnId = -1
-        var pumpThread: Thread? = null
+        var pumpInThread: Thread? = null
+        var pumpOutThread: Thread? = null
+        val inboundQueue = LinkedBlockingQueue<ByteArray>(64)
 
         return try {
             val tunnelReady = CompletableFuture<Boolean>()
@@ -251,6 +286,11 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
             clientRaw.soTimeout = timeoutMs
             clientRaw.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), localPort), timeoutMs)
             val bridge = server.accept()
+            // Verify loopback peer matches our own client socket to prevent local port-race hijack
+            if (bridge.remoteSocketAddress != clientRaw.localSocketAddress) {
+                try { bridge.close() } catch (_: Exception) {}
+                return null
+            }
             accepted = bridge
             bridge.soTimeout = timeoutMs
             val bridgeOut = bridge.getOutputStream()
@@ -262,27 +302,28 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
 
                 override fun onDataReceived(connId: Int, data: ByteArray, offset: Int, length: Int) {
                     if (closed.get() || length <= 0 || offset < 0 || offset + length > data.size) return
-                    try {
-                        synchronized(bridgeOut) {
-                            bridgeOut.write(data, offset, length)
-                            bridgeOut.flush()
-                        }
-                        engine.acknowledgeData(connId, length)
-                    } catch (_: Exception) {
+                    val copy = data.copyOfRange(offset, offset + length)
+                    // Non-blocking enqueue so lwip-loop thread can never stall on loopback socket writes
+                    if (!inboundQueue.offer(copy)) {
                         closed.set(true)
                         engine.closeConnection(connId)
+                        try { bridge.close() } catch (_: Exception) {}
+                    } else {
+                        engine.acknowledgeData(connId, length)
                     }
                 }
 
                 override fun onConnectionClosed(connId: Int, reason: String) {
                     tunnelReady.complete(false)
                     closed.set(true)
+                    inboundQueue.offer(ByteArray(0))
                     try { bridge.close() } catch (_: Exception) {}
                 }
 
                 override fun onError(connId: Int, error: String) {
                     tunnelReady.complete(false)
                     closed.set(true)
+                    inboundQueue.offer(ByteArray(0))
                     try { bridge.close() } catch (_: Exception) {}
                 }
             })
@@ -290,7 +331,23 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
             if (!tunnelReady.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)) return null
 
             val activeConnId = tunnelConnId
-            pumpThread = Thread({
+            pumpOutThread = Thread({
+                try {
+                    while (!closed.get()) {
+                        val chunk = inboundQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                        if (chunk.isEmpty()) break
+                        bridgeOut.write(chunk)
+                        bridgeOut.flush()
+                    }
+                } catch (_: Exception) {
+                    closed.set(true)
+                }
+            }, "omnia-dns-tls-rx").apply {
+                isDaemon = true
+                start()
+            }
+
+            pumpInThread = Thread({
                 val buf = ByteArray(16384)
                 try {
                     val inp = bridge.getInputStream()
@@ -304,7 +361,7 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
                 } finally {
                     closed.set(true)
                 }
-            }, "omnia-dns-tls-pump").apply {
+            }, "omnia-dns-tls-tx").apply {
                 isDaemon = true
                 start()
             }
@@ -325,11 +382,13 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
             null
         } finally {
             closed.set(true)
+            inboundQueue.offer(ByteArray(0))
             if (tunnelConnId >= 0) engine.closeConnection(tunnelConnId)
             try { accepted?.close() } catch (_: Exception) {}
             try { clientRaw?.close() } catch (_: Exception) {}
             try { server.close() } catch (_: Exception) {}
-            try { pumpThread?.join(500) } catch (_: Exception) {}
+            try { pumpInThread?.join(500) } catch (_: Exception) {}
+            try { pumpOutThread?.join(500) } catch (_: Exception) {}
         }
     }
 }
@@ -413,6 +472,10 @@ class TunnelDnsResolver(
         bootstrapCache.clear()
     }
 
+    fun cancel() {
+        transport.cancelAll()
+    }
+
     /**
      * Resolves a domain name to an IP address string using the configured custom DNS protocol.
      * Strictly uses the tunnel transport — never Android's system resolver.
@@ -439,15 +502,16 @@ class TunnelDnsResolver(
             return null
         }
 
-        val responseWire = forwardRawQuery(query) ?: run {
-            domainCache[cacheKey] = CacheEntry(emptyList(), now + NEGATIVE_CACHE_TTL_MS)
-            return null
-        }
+        // Do NOT negative-cache transport/bootstrap failures (e.g. before OpenVPN pushes DNS)
+        val responseWire = forwardRawQuery(query) ?: return null
 
         val parsed = DnsWireCodec.parseResponse(responseWire, expectedTxId = txId) ?: return null
         val ttlMs = (parsed.minTtlSeconds.toLong() * 1000L).coerceIn(MIN_CACHE_TTL_MS, MAX_CACHE_TTL_MS)
         if (parsed.addresses.isEmpty()) {
-            domainCache[cacheKey] = CacheEntry(emptyList(), now + NEGATIVE_CACHE_TTL_MS)
+            // Only negative-cache authoritative NXDOMAIN (3) or NODATA (0) answers
+            if (parsed.rcode == 0 || parsed.rcode == 3) {
+                domainCache[cacheKey] = CacheEntry(emptyList(), now + NEGATIVE_CACHE_TTL_MS)
+            }
             return null
         }
 
@@ -557,13 +621,14 @@ class TunnelDnsResolver(
         // Strict zero-leak bootstrap list:
         // 1. User-configured plain UDP/TCP bootstrap endpoint (if set)
         // 2. OpenVPN server-pushed DNS strictly inside the tunnel
-        val bootstrapTargets = mutableListOf<Pair<String, Int>>()
+        val bootstrapTargets = mutableListOf<Triple<DnsProtocol, String, Int>>()
         val customBootstrap = config.bootstrapEndpoint
         if (customBootstrap != null) {
-            bootstrapTargets.add(customBootstrap.host to customBootstrap.port)
+            bootstrapTargets.add(Triple(customBootstrap.protocol, customBootstrap.host, customBootstrap.port))
         } else {
+            val fallbackProto = if (config.bootstrapProtocol == DnsProtocol.TCP) DnsProtocol.TCP else DnsProtocol.UDP
             for (ip in serverPushedDns) {
-                bootstrapTargets.add(ip to 53)
+                bootstrapTargets.add(Triple(fallbackProto, ip, 53))
             }
         }
 
@@ -579,8 +644,8 @@ class TunnelDnsResolver(
             return null
         }
 
-        for ((bHost, bPort) in bootstrapTargets) {
-            val resp = when (config.bootstrapProtocol) {
+        for ((bProto, bHost, bPort) in bootstrapTargets) {
+            val resp = when (bProto) {
                 DnsProtocol.TCP -> transport.exchangeTcp(bHost, bPort, query, timeoutMs)
                 else -> queryPlainUdpWithTcpFallback(bHost, bPort, query)
             } ?: continue

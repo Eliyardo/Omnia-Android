@@ -17,10 +17,13 @@
 #include <functional>
 #include <thread>
 #include <vector>
+#include <deque>
+#include <condition_variable>
 
 /* Forward declarations */
 struct TunnelConnection;
 class OpenVpnClientImpl;
+class LwipTunnel;
 
 /*
  * Callback interface from native -> Java
@@ -149,7 +152,8 @@ private:
     std::recursive_mutex connectionsMutex;
     std::unordered_map<int, std::shared_ptr<TunnelConnection>> connections;
 
-    /* Transport thread for lwIP event loop */
+    /* Transport thread and owned lwIP instance */
+    std::unique_ptr<LwipTunnel> lwipTunnel;
     std::thread lwipThread;
     std::mutex dnsMutex;
     std::string customDns1;
@@ -161,13 +165,17 @@ private:
     /* TUN Mode DNS interception shim */
     std::atomic<bool> interceptDnsEnabled{false};
     std::atomic<bool> dnsShimRunning{false};
-    std::atomic<int> dnsShimQueriesInFlight{0};
     int dnsShimFd[2] = {-1, -1}; /* socketpair: [0]=core side, [1]=shim side */
-    int tunRealFd = -1;          /* real Android tun0 fd (not owned/closed by shim) */
+    int tunRealFd = -1;          /* real Android tun0 dup fd owned and closed by shim */
     std::mutex tunWriteMutex;
     std::mutex dnsShimMutex;
     std::thread dnsShimThread;
+    std::mutex dnsQueueMutex;
+    std::condition_variable dnsQueueCv;
+    std::deque<std::pair<int, std::vector<uint8_t>>> dnsJobQueue;
+    std::vector<std::thread> dnsWorkerThreads;
     void dnsShimLoop(int realFd, int shimFd);
+    void dnsWorkerLoop();
     void stopDnsShim();
     void handleInterceptedDnsPacket(const std::vector<uint8_t>& packet, int realFd);
 

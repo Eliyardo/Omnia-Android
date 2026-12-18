@@ -33,7 +33,7 @@ class TunnelEngine;
 class LwipTunnel {
 public:
     struct CallbackCtx {
-        LwipTunnel* self = nullptr;
+        std::atomic<LwipTunnel*> self{nullptr};
         int connId = -1;
         CallbackCtx(LwipTunnel* s, int id) : self(s), connId(id) {}
     };
@@ -92,15 +92,17 @@ private:
     int tunFd = -1;
     bool initialized = false;
     std::recursive_mutex lwipMutex;
-    std::unordered_map<int, std::unique_ptr<CallbackCtx>> cbContexts;
+    std::unordered_map<int, std::shared_ptr<CallbackCtx>> cbContexts;
 
-    CallbackCtx* registerCallbackCtx(int connId);
+    std::shared_ptr<CallbackCtx> registerCallbackCtx(int connId);
     void unregisterCallbackCtx(int connId);
 
     /* Static callbacks for lwIP (trampoline to instance methods) */
     static err_t netifInitFunc(struct netif* netif);
     static err_t netifOutputFunc(struct netif* netif, struct pbuf* p, const ip4_addr_t* ipaddr);
+#if LWIP_IPV6
     static err_t netifOutput6Func(struct netif* netif, struct pbuf* p, const ip6_addr_t* ipaddr);
+#endif
     static err_t tcpConnectedCb(void* arg, struct tcp_pcb* tpcb, err_t err);
     static err_t tcpRecvCb(void* arg, struct tcp_pcb* tpcb, struct pbuf* p, err_t err);
     static void tcpErrCb(void* arg, err_t err);

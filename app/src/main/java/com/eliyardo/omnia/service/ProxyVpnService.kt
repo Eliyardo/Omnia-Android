@@ -126,6 +126,8 @@ class ProxyVpnService : VpnService() {
     @Volatile private var cachedServerPushedDns: List<String> = emptyList()
     @Volatile private var activeTunDnsResolver: TunnelDnsResolver? = null
     @Volatile private var activeProxyDnsResolver: TunnelDnsResolver? = null
+    @Volatile private var activeTunInterceptEnabled: Boolean = false
+    @Volatile private var initialDnsLoaded: Boolean = false
     @Volatile private var cachedSplitTunnelEnabled: Boolean = false
     @Volatile private var cachedSplitTunnelMode: String = AppSettings.SPLIT_TUNNEL_ALLOWLIST
     @Volatile private var cachedSplitTunnelApps: Set<String> = emptySet()
@@ -172,7 +174,7 @@ class ProxyVpnService : VpnService() {
         tunnelEngine.initialize()
         tunnelEngine.onProtectSocketCallback = { socket ->
             var ok = protect(socket)
-            Log.i(TAG, "VpnService.protect(socket=$socket) returned $ok")
+            if (BuildConfig.DEBUG) Log.i(TAG, "VpnService.protect(socket=$socket) returned $ok")
             if (!ok) {
                 try {
                     val cm = getSystemService(ConnectivityManager::class.java)
@@ -184,7 +186,7 @@ class ProxyVpnService : VpnService() {
                             try {
                                 activeNet.bindSocket(pfd.fileDescriptor)
                                 ok = true
-                                Log.i(TAG, "Bound socket $socket directly to active physical network $activeNet")
+                                if (BuildConfig.DEBUG) Log.i(TAG, "Bound socket $socket directly to active physical network $activeNet")
                             } finally {
                                 val detached = try { pfd.detachFd() } catch (_: Exception) { -1 }
                                 if (detached != -1 && detached != socket) {
@@ -234,38 +236,17 @@ class ProxyVpnService : VpnService() {
             launch { settings.upstreamProxyPassword.collect { cachedUpstreamProxyPassword = it } }
             launch { settings.upstreamProxyAllowCleartext.collect { cachedUpstreamProxyAllowCleartext = it } }
             launch {
-                settings.dnsProvider.collect {
-                    cachedDnsProvider = it
-                    applyDnsSettings()
-                }
-            }
-            launch {
-                settings.customDnsProtocol.collect {
-                    cachedCustomDnsProtocol = it
-                    applyDnsSettings()
-                }
-            }
-            launch {
-                settings.customDnsPrimary.collect {
-                    cachedCustomDnsPrimary = it
-                    applyDnsSettings()
-                }
-            }
-            launch {
-                settings.customDnsSecondary.collect {
-                    cachedCustomDnsSecondary = it
-                    applyDnsSettings()
-                }
-            }
-            launch {
-                settings.customDnsBootstrapProtocol.collect {
-                    cachedCustomDnsBootstrapProtocol = it
-                    applyDnsSettings()
-                }
-            }
-            launch {
-                settings.customDnsBootstrap.collect {
-                    cachedCustomDnsBootstrap = it
+                combine(
+                    settings.dnsMode,
+                    settings.dnsProvider,
+                    settings.customDnsProtocol,
+                    settings.customDnsPrimary,
+                    settings.customDnsSecondary,
+                    settings.customDnsBootstrapProtocol,
+                    settings.customDnsBootstrap
+                ) { values ->
+                    values.toList()
+                }.distinctUntilChanged().collect {
                     applyDnsSettings()
                 }
             }
@@ -408,15 +389,21 @@ class ProxyVpnService : VpnService() {
 
                         val contentToConnect = profileContent
                         if (!contentToConnect.isNullOrEmpty() && isActive && !isUserInitiatedDisconnect) {
-                            val activeDnsCfg = buildActiveCustomDnsConfig()
-                            val shouldInterceptTunDns = isTunMode && activeDnsCfg != null
-                            if (shouldInterceptTunDns) {
-                                activeTunDnsResolver = TunnelDnsResolver(activeDnsCfg, DirectInTunnelTransport()).also {
-                                    it.updateServerPushedDns(cachedServerPushedDns)
-                                }
+                            val activeDnsCfg = if (settings.dnsMode.first() == AppSettings.DNS_MODE_REMOTE) {
+                                buildActiveCustomDnsConfig()
                             } else {
-                                activeTunDnsResolver = null
+                                null
                             }
+                            val shouldInterceptTunDns = isTunMode && activeDnsCfg != null
+                            val previousTun = activeTunDnsResolver
+                            activeTunInterceptEnabled = shouldInterceptTunDns
+                            cachedServerPushedDns = emptyList()
+                            activeTunDnsResolver = if (shouldInterceptTunDns) {
+                                TunnelDnsResolver(activeDnsCfg!!, DirectInTunnelTransport())
+                            } else {
+                                null
+                            }
+                            previousTun?.cancel()
                             withContext(Dispatchers.IO) {
                                 tunnelEngine.connect(
                                     profileContent = contentToConnect,
@@ -452,11 +439,10 @@ class ProxyVpnService : VpnService() {
             saveCrashLog(t)
         }
 
-        return if (isKillSwitchBlocking || tunnelEngine.state.value is com.eliyardo.omnia.tunnel.TunnelState.Connected || tunnelEngine.state.value is com.eliyardo.omnia.tunnel.TunnelState.Connecting) {
-            START_STICKY
-        } else {
-            START_NOT_STICKY
-        }
+        // Always return START_NOT_STICKY: Android calls onStartCommand(null) on START_STICKY restart,
+        // which cannot safely restore an in-memory staged session or TUN fd. Use system Always-on VPN
+        // + lockdown mode for OS-enforced kill-switch persistence across process death.
+        return START_NOT_STICKY
     }
 
     private fun establishVpnInterface(
@@ -497,11 +483,11 @@ class ProxyVpnService : VpnService() {
                     val actualIpv6Prefix = if (ipv6Prefix in 1..128) ipv6Prefix else 64
                     builder.addAddress(assignedIpv6, actualIpv6Prefix)
                     builder.addRoute("::", 0)
-                    Log.i(TAG, "Configured pushed IPv6 address: $assignedIpv6/$actualIpv6Prefix and route ::/0")
+                    if (BuildConfig.DEBUG) Log.i(TAG, "Configured pushed IPv6 address: $assignedIpv6/$actualIpv6Prefix and route ::/0")
                 } else {
                     builder.addAddress("fd00::1", 128)
                     builder.addRoute("::", 0)
-                    Log.i(TAG, "Configured IPv6 leak-protection blackhole fd00::1/128 and route ::/0")
+                    if (BuildConfig.DEBUG) Log.i(TAG, "Configured IPv6 leak-protection blackhole fd00::1/128 and route ::/0")
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Could not configure IPv6 route on VpnService.Builder", e)
@@ -515,7 +501,7 @@ class ProxyVpnService : VpnService() {
                         val routeIp = parts[0]
                         val routePrefix = parts[1].toIntOrNull() ?: continue
                         builder.addRoute(routeIp, routePrefix)
-                        Log.i(TAG, "Added pushed route: $routeIp/$routePrefix")
+                        if (BuildConfig.DEBUG) Log.i(TAG, "Added pushed route: $routeIp/$routePrefix")
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed adding pushed route $r", e)
@@ -526,7 +512,7 @@ class ProxyVpnService : VpnService() {
             if (rerouteGwIpv4 || pushedRoutes.isEmpty()) {
                 try {
                     builder.addRoute("0.0.0.0", 0)
-                    Log.i(TAG, "Added default IPv4 route 0.0.0.0/0 (rerouteGwIpv4=$rerouteGwIpv4, pushedRoutes=${pushedRoutes.size})")
+                    if (BuildConfig.DEBUG) Log.i(TAG, "Added default IPv4 route 0.0.0.0/0 (rerouteGwIpv4=$rerouteGwIpv4, pushedRoutes=${pushedRoutes.size})")
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed adding default IPv4 route 0.0.0.0/0", e)
                 }
@@ -553,7 +539,7 @@ class ProxyVpnService : VpnService() {
                             val addr = java.net.InetAddress.getByName(parts[0])
                             val pfx = parts[1].toIntOrNull() ?: continue
                             builder.excludeRoute(android.net.IpPrefix(addr, pfx))
-                            Log.i(TAG, "Excluded route: $ex")
+                            if (BuildConfig.DEBUG) Log.i(TAG, "Excluded route: $ex")
                         }
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed excluding route $ex", e)
@@ -563,13 +549,13 @@ class ProxyVpnService : VpnService() {
 
             // DNS Configuration - guarantee at least one valid DNS server is added to prevent DNS leaks
             var dnsAdded = false
-            val activeDnsConfig = buildActiveCustomDnsConfig()
+            val activeDnsConfig = if (activeTunInterceptEnabled) buildActiveCustomDnsConfig() else null
             if (activeDnsConfig != null) {
                 try {
                     builder.addDnsServer(TUN_DNS_INTERCEPT_IP)
                     builder.addRoute(TUN_DNS_INTERCEPT_IP, 32)
                     dnsAdded = true
-                    Log.i(TAG, "TUN DNS intercept enabled via $TUN_DNS_INTERCEPT_IP -> ${activeDnsConfig.primary.formatDisplay()}")
+                    if (BuildConfig.DEBUG) Log.i(TAG, "TUN DNS intercept enabled via $TUN_DNS_INTERCEPT_IP -> ${activeDnsConfig.primary.formatDisplay()}")
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to add TUN DNS intercept IP $TUN_DNS_INTERCEPT_IP", e)
                 }
@@ -660,10 +646,15 @@ class ProxyVpnService : VpnService() {
 
             if (dnsMode != AppSettings.DNS_MODE_REMOTE) {
                 activeProxyDnsResolver = null
-                activeTunDnsResolver = null
                 socks5Server?.customDnsResolver = null
                 httpProxyServer?.customDnsResolver = null
                 tunnelEngine.setCustomDns(null, null)
+                if (cachedTunnelMode == AppSettings.TUNNEL_MODE_TUN && activeTunInterceptEnabled) {
+                    scheduleTunDnsModeReconnect()
+                } else {
+                    activeTunDnsResolver?.cancel()
+                    activeTunDnsResolver = null
+                }
                 return
             }
 
@@ -671,13 +662,28 @@ class ProxyVpnService : VpnService() {
                 provider, protocolId, prim, sec, bootProtoId, bootRaw
             )
 
+            val wasInitial = !initialDnsLoaded
+            initialDnsLoaded = true
+
+            val isTunConnectedOrConnecting =
+                cachedTunnelMode == AppSettings.TUNNEL_MODE_TUN &&
+                    (tunnelEngine.state.value is TunnelState.Connected ||
+                        tunnelEngine.state.value is TunnelState.Connecting ||
+                        tunnelEngine.state.value is TunnelState.Reconnecting)
+
             if (dnsConfig == null) {
                 // Config Default (OpenVPN server-pushed DNS)
                 activeProxyDnsResolver = null
-                activeTunDnsResolver = null
                 socks5Server?.customDnsResolver = null
                 httpProxyServer?.customDnsResolver = null
                 tunnelEngine.setCustomDns(null, null)
+                if (!wasInitial && isTunConnectedOrConnecting && activeTunInterceptEnabled) {
+                    // Do NOT null out activeTunDnsResolver while tun0 still routes to 198.18.0.53
+                    scheduleTunDnsModeReconnect()
+                } else if (!activeTunInterceptEnabled) {
+                    activeTunDnsResolver?.cancel()
+                    activeTunDnsResolver = null
+                }
             } else {
                 // Update Proxy Mode custom resolver (UDP/TCP/DoH/DoT) live
                 val proxyRes = TunnelDnsResolver(dnsConfig, ProxyEngineTransport(tunnelEngine)).also {
@@ -687,11 +693,18 @@ class ProxyVpnService : VpnService() {
                 socks5Server?.customDnsResolver = proxyRes
                 httpProxyServer?.customDnsResolver = proxyRes
 
-                // Update TUN Mode custom resolver (UDP/TCP/DoH/DoT) live
-                val tunRes = TunnelDnsResolver(dnsConfig, DirectInTunnelTransport()).also {
-                    it.updateServerPushedDns(cachedServerPushedDns)
+                if (!wasInitial && isTunConnectedOrConnecting && !activeTunInterceptEnabled) {
+                    // TUN session was established without DNS shim; reconnect cleanly to attach shim
+                    scheduleTunDnsModeReconnect()
+                } else {
+                    // Update TUN Mode custom resolver live when shim is already active (or before connect)
+                    val previousTun = activeTunDnsResolver
+                    val tunRes = TunnelDnsResolver(dnsConfig, DirectInTunnelTransport()).also {
+                        it.updateServerPushedDns(cachedServerPushedDns)
+                    }
+                    activeTunDnsResolver = tunRes
+                    previousTun?.cancel()
                 }
-                activeTunDnsResolver = tunRes
 
                 // For plain UDP on default port 53, also keep lwIP's native DNS updated
                 if (dnsConfig.protocol == DnsProtocol.UDP && dnsConfig.primary.port == 53) {
@@ -703,6 +716,63 @@ class ProxyVpnService : VpnService() {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed applying DNS settings", e)
+        }
+    }
+
+    private fun scheduleTunDnsModeReconnect() {
+        val targetContent = lastProfileContent ?: return
+        if (isUserInitiatedDisconnect) return
+        Log.i(TAG, "TUN DNS interception mode changed; reconnecting tunnel to re-establish tun0")
+        reconnectJob?.cancel()
+        reconnectJob = serviceScope.launch {
+            delay(150)
+            val isTun = settings.tunnelMode.first() == AppSettings.TUNNEL_MODE_TUN
+            if (!isTun || isUserInitiatedDisconnect) return@launch
+            val isRemoteDns = settings.dnsMode.first() == AppSettings.DNS_MODE_REMOTE
+            val activeDnsCfg = if (isRemoteDns) buildActiveCustomDnsConfig() else null
+            val shouldIntercept = activeDnsCfg != null
+            val previousTun = activeTunDnsResolver
+            activeTunInterceptEnabled = shouldIntercept
+            activeTunDnsResolver = if (shouldIntercept) {
+                TunnelDnsResolver(activeDnsCfg!!, DirectInTunnelTransport()).also {
+                    it.updateServerPushedDns(cachedServerPushedDns)
+                }
+            } else {
+                null
+            }
+            previousTun?.cancel()
+            val securityLevel = settings.securityLevel.first()
+            val enforceTls13 = settings.enforceTls13.first()
+            val protoOverride = settings.vpnProtocolOverride.first()
+            val connTimeout = settings.connectionTimeout.first()
+            val ipv6Enabled = settings.ipv6Enabled.first()
+            val bypassLanTun = settings.bypassLanTun.first()
+            val upstreamProxyEnabled = settings.upstreamProxyEnabled.first()
+            val upstreamProxyHost = if (upstreamProxyEnabled) settings.upstreamProxyHost.first() else ""
+            val upstreamProxyPort = if (upstreamProxyEnabled) settings.upstreamProxyPort.first() else 0
+            val upstreamProxyUser = if (upstreamProxyEnabled) settings.upstreamProxyUsername.first() else ""
+            val upstreamProxyPass = if (upstreamProxyEnabled) settings.upstreamProxyPassword.first() else ""
+            val upstreamProxyCleartext = settings.upstreamProxyAllowCleartext.first()
+            withContext(Dispatchers.IO) {
+                tunnelEngine.connect(
+                    profileContent = targetContent,
+                    username = lastUsername,
+                    password = lastPassword,
+                    isTunMode = true,
+                    securityLevel = securityLevel,
+                    enforceTls13 = enforceTls13,
+                    protoOverride = protoOverride,
+                    connTimeout = connTimeout,
+                    ipv6Enabled = ipv6Enabled,
+                    bypassLanTun = bypassLanTun,
+                    upstreamProxyHost = upstreamProxyHost,
+                    upstreamProxyPort = upstreamProxyPort,
+                    upstreamProxyUser = upstreamProxyUser,
+                    upstreamProxyPass = upstreamProxyPass,
+                    upstreamProxyAllowCleartext = upstreamProxyCleartext,
+                    interceptDns = shouldIntercept
+                )
+            }
         }
     }
 
@@ -738,6 +808,10 @@ class ProxyVpnService : VpnService() {
                 proxyStartJob?.cancel()
                 proxyStartJob = null
                 stopProxyServersInternal()
+                activeTunDnsResolver?.cancel()
+                activeTunDnsResolver = null
+                activeTunInterceptEnabled = false
+                cachedServerPushedDns = emptyList()
                 tunnelEngine.disconnect()
                 try {
                     vpnInterface?.close()
@@ -915,7 +989,21 @@ class ProxyVpnService : VpnService() {
                     val upstreamProxyPass = if (upstreamProxyEnabled) settings.upstreamProxyPassword.first() else ""
                     val upstreamProxyCleartext = settings.upstreamProxyAllowCleartext.first()
 
-                    val shouldInterceptTunDns = isTun && buildActiveCustomDnsConfig() != null
+                    val activeDnsCfg = if (settings.dnsMode.first() == AppSettings.DNS_MODE_REMOTE) {
+                        buildActiveCustomDnsConfig()
+                    } else {
+                        null
+                    }
+                    val shouldInterceptTunDns = isTun && activeDnsCfg != null
+                    val previousTun = activeTunDnsResolver
+                    activeTunInterceptEnabled = shouldInterceptTunDns
+                    cachedServerPushedDns = emptyList()
+                    activeTunDnsResolver = if (shouldInterceptTunDns) {
+                        TunnelDnsResolver(activeDnsCfg!!, DirectInTunnelTransport())
+                    } else {
+                        null
+                    }
+                    previousTun?.cancel()
                     withContext(Dispatchers.IO) {
                         tunnelEngine.connect(
                             profileContent = targetContent,
@@ -1096,6 +1184,11 @@ class ProxyVpnService : VpnService() {
         } catch (_: Exception) {}
         socks5Server = null
         httpProxyServer = null
+        activeProxyDnsResolver = null
+        activeTunDnsResolver?.cancel()
+        activeTunDnsResolver = null
+        activeTunInterceptEnabled = false
+        cachedServerPushedDns = emptyList()
         _proxyState.value = ProxyState()
         lastProfileId = null
         lastProfileContent = null

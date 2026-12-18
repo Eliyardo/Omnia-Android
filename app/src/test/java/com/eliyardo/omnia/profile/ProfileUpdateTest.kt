@@ -53,7 +53,7 @@ class ProfileUpdateTest {
             original = originalOvpn,
             host = "vpn.example.com\r\ninjected-host-directive",
             port = 1194,
-            proto = "udp\r\ninjected-proto-directive",
+            proto = "udp",
             username = maliciousUser,
             password = maliciousPass
         )
@@ -62,7 +62,6 @@ class ProfileUpdateTest {
 
         // Ensure CRLF was stripped so no separate injected directives exist
         assertFalse("Injected host directive line must not exist", configLines.contains("injected-host-directive"))
-        assertFalse("Injected proto directive line must not exist", configLines.contains("injected-proto-directive"))
         assertFalse("Injected username directive line must not exist", configLines.contains("injected-directive"))
         assertFalse("Injected redirect-gateway line must not exist", configLines.contains("redirect-gateway def1"))
         assertFalse("Injected password directive line must not exist", configLines.contains("injected-password-directive"))
@@ -109,6 +108,18 @@ class ProfileUpdateTest {
             host = "vpn.example.com;id",
             port = 1194,
             proto = "udp",
+            username = null,
+            password = null
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testUpdateRawContentRejectsInvalidProtocol() {
+        ProfileManager.updateRawContent(
+            original = "client\nremote vpn.example.com 1194\nproto udp\n",
+            host = "vpn.example.com",
+            port = 1194,
+            proto = "udp cipher none",
             username = null,
             password = null
         )

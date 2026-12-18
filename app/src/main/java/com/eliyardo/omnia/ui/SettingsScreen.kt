@@ -84,10 +84,8 @@ fun SettingsScreen(
     val proxyPasswordDecryptError by viewModel.settings.proxyPasswordDecryptError.collectAsState(initial = false)
     val dnsMode by viewModel.settings.dnsMode.collectAsState(initial = AppSettings.DNS_MODE_REMOTE)
     val dnsProvider by viewModel.settings.dnsProvider.collectAsState(initial = AppSettings.DNS_PROVIDER_SERVER)
-    val customDnsProtocol by viewModel.settings.customDnsProtocol.collectAsState(initial = com.eliyardo.omnia.dns.DnsProtocol.UDP.id)
     val customDnsPrimary by viewModel.settings.customDnsPrimary.collectAsState(initial = "")
     val customDnsSecondary by viewModel.settings.customDnsSecondary.collectAsState(initial = "")
-    val customDnsBootstrapProtocol by viewModel.settings.customDnsBootstrapProtocol.collectAsState(initial = com.eliyardo.omnia.dns.DnsProtocol.UDP.id)
     val customDnsBootstrap by viewModel.settings.customDnsBootstrap.collectAsState(initial = "")
     val autoReconnect by viewModel.settings.autoReconnect.collectAsState(initial = true)
     val reconnectDelay by viewModel.settings.reconnectDelaySeconds.collectAsState(initial = 5)
@@ -467,10 +465,8 @@ fun SettingsScreen(
             // ================= SECTION 4: DNS CONFIGURATION =================
             SettingsDnsSection(
                 dnsProvider = dnsProvider,
-                customDnsProtocol = customDnsProtocol,
                 customDnsPrimary = customDnsPrimary,
                 customDnsSecondary = customDnsSecondary,
-                customDnsBootstrapProtocol = customDnsBootstrapProtocol,
                 customDnsBootstrap = customDnsBootstrap,
                 onProviderChange = { id -> scope.launch { viewModel.settings.setDnsProvider(id) } },
                 onProtocolChange = { proto -> scope.launch { viewModel.settings.setCustomDnsProtocol(proto) } },

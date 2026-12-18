@@ -51,9 +51,12 @@
 
 /* --- IP settings --- */
 #define LWIP_IPV4                   1
-#define LWIP_IPV6                   1
+#define LWIP_IPV6                   0
 #define LWIP_ICMP                   1
 #define LWIP_RAW                    1
+#define LWIP_AUTOIP                 0
+#define LWIP_DHCP                   0
+#define LWIP_IGMP                   0
 #define IP_FORWARD                  0
 #define IP_REASSEMBLY               1
 #define IP_FRAG                     1

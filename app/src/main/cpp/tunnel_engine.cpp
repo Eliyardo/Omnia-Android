@@ -18,8 +18,13 @@
 #include <pthread.h>
 
 #define LOG_TAG "TunnelEngine"
+#ifndef NDEBUG
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
+#else
+#define LOGI(...) ((void)0)
+#define LOGD(...) ((void)0)
+#endif
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 /* ============================================================
@@ -72,12 +77,19 @@ void TunnelCallbacks::log(int level, const char* fmt, ...) {
         env->DeleteLocalRef(msg);
     }
 
-    /* Also log to logcat */
+    /* Also log to logcat (errors and warnings always; info/debug in debug builds only) */
+#ifndef NDEBUG
     int prio = ANDROID_LOG_DEBUG;
     if (level <= 1) prio = ANDROID_LOG_ERROR;
     else if (level == 2) prio = ANDROID_LOG_WARN;
     else if (level == 3) prio = ANDROID_LOG_INFO;
     __android_log_print(prio, LOG_TAG, "%s", buf);
+#else
+    if (level <= 2) {
+        int prio = (level <= 1) ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN;
+        __android_log_print(prio, LOG_TAG, "%s", buf);
+    }
+#endif
 }
 
 void TunnelCallbacks::stateChanged(int state, const std::string& message) {
@@ -103,9 +115,14 @@ void TunnelCallbacks::tunnelConnected(int connId) {
 }
 
 void TunnelCallbacks::tunnelDataReceived(int connId, const uint8_t* data, int length) {
+    if (!data || length <= 0) return;
     JNIEnv* env = getEnv();
     if (env && engineObj && onTunnelDataReceived) {
         jbyteArray jdata = env->NewByteArray(length);
+        if (!jdata) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return;
+        }
         env->SetByteArrayRegion(jdata, 0, length, reinterpret_cast<const jbyte*>(data));
         env->CallVoidMethod(engineObj, onTunnelDataReceived, connId, jdata, 0, length);
         if (env->ExceptionCheck()) {
@@ -116,11 +133,20 @@ void TunnelCallbacks::tunnelDataReceived(int connId, const uint8_t* data, int le
 }
 
 void TunnelCallbacks::tunnelUdpDataReceived(int connId, const std::string& remoteHost, int remotePort, const uint8_t* data, int length) {
+    if (!data || length < 0) return;
     JNIEnv* env = getEnv();
     if (env && engineObj && onTunnelUdpDataReceived) {
         jstring jHost = env->NewStringUTF(remoteHost.c_str());
         jbyteArray jdata = env->NewByteArray(length);
-        env->SetByteArrayRegion(jdata, 0, length, reinterpret_cast<const jbyte*>(data));
+        if (!jHost || !jdata) {
+            if (jHost) env->DeleteLocalRef(jHost);
+            if (jdata) env->DeleteLocalRef(jdata);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return;
+        }
+        if (length > 0) {
+            env->SetByteArrayRegion(jdata, 0, length, reinterpret_cast<const jbyte*>(data));
+        }
         env->CallVoidMethod(engineObj, onTunnelUdpDataReceived, connId, jHost, (jint)remotePort, jdata, 0, length);
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
@@ -271,8 +297,6 @@ std::vector<uint8_t> TunnelCallbacks::tunDnsQuery(const uint8_t* query, int leng
 /* ============================================================
  * TunnelEngine implementation
  * ============================================================ */
-
-static std::unique_ptr<LwipTunnel> g_lwipTunnel;
 
 TunnelEngine::TunnelEngine() {
     tunFd[0] = -1;
@@ -529,8 +553,8 @@ void TunnelEngine::setCustomDns(const std::string& dns1, const std::string& dns2
         d2 = !customDns2.empty() ? customDns2 : (lastPushedDns.size() > 1 ? lastPushedDns[1] : "8.8.8.8");
     }
 
-    if (g_lwipTunnel) {
-        g_lwipTunnel->setDnsServers(d1, d2);
+    if (lwipTunnel) {
+        lwipTunnel->setDnsServers(d1, d2);
         callbacks.log(3, "DNS configuration updated live: DNS1=%s, DNS2=%s", d1.c_str(), d2.c_str());
     }
 }
@@ -550,8 +574,8 @@ void TunnelEngine::onTunnelEstablished(const std::string& ip, int prefix, const 
         dns2 = !customDns2.empty() ? customDns2 : (dns.size() > 1 ? dns[1] : "8.8.8.8");
     }
 
-    if (g_lwipTunnel) {
-        g_lwipTunnel->configure(actualIp, actualPrefix, actualGw, dns1, dns2, actualMtu);
+    if (lwipTunnel) {
+        lwipTunnel->configure(actualIp, actualPrefix, actualGw, dns1, dns2, actualMtu);
     }
 
     callbacks.serverDnsPushed(dns);
@@ -563,7 +587,8 @@ void TunnelEngine::onTunnelEstablished(const std::string& ip, int prefix, const 
 namespace {
     constexpr uint8_t kTunDnsInterceptIp[4] = {198, 18, 0, 53};
     constexpr uint16_t kDnsPort = 53;
-    constexpr int kMaxConcurrentTunDnsQueries = 16;
+    constexpr size_t kDnsWorkerCount = 4;
+    constexpr size_t kMaxQueuedTunDnsQueries = 32;
 
     uint16_t computeIpv4Checksum(const uint8_t* hdr, size_t len) {
         uint32_t sum = 0;
@@ -585,6 +610,7 @@ namespace {
         if (version != 4) return false;
         size_t ihl = (pkt[0] & 0x0F) * 4;
         if (ihl < 20 || len < static_cast<ssize_t>(ihl + 8)) return false;
+        if ((pkt[6] & 0x1F) != 0 || pkt[7] != 0) return false; // Ignore IPv4 fragments
         if (pkt[9] != 17) return false; // UDP
         if (memcmp(pkt + 16, kTunDnsInterceptIp, 4) != 0) return false;
         uint16_t dstPort = (static_cast<uint16_t>(pkt[ihl + 2]) << 8) | pkt[ihl + 3];
@@ -655,6 +681,14 @@ int TunnelEngine::wrapTunFdForDnsIntercept(int realTunFd) {
 
     tunRealFd = realTunFd;
     dnsShimRunning.store(true);
+    {
+        std::lock_guard<std::mutex> qlock(dnsQueueMutex);
+        dnsJobQueue.clear();
+    }
+    dnsWorkerThreads.reserve(kDnsWorkerCount);
+    for (size_t i = 0; i < kDnsWorkerCount; ++i) {
+        dnsWorkerThreads.emplace_back(&TunnelEngine::dnsWorkerLoop, this);
+    }
     int dupCoreFd = dup(dnsShimFd[0]);
     int shimSideFd = dnsShimFd[1];
     dnsShimThread = std::thread(&TunnelEngine::dnsShimLoop, this, realTunFd, shimSideFd);
@@ -663,9 +697,15 @@ int TunnelEngine::wrapTunFdForDnsIntercept(int realTunFd) {
 }
 
 void TunnelEngine::stopDnsShim() {
-    dnsShimRunning.store(false);
+    {
+        // Hold dnsQueueMutex while clearing dnsShimRunning to prevent lost-wakeup deadlock on dnsQueueCv
+        std::lock_guard<std::mutex> qlock(dnsQueueMutex);
+        dnsShimRunning.store(false);
+    }
     int fd0 = -1, fd1 = -1;
-    std::thread threadToJoin;
+    int oldRealFd = -1;
+    std::thread shimToJoin;
+    std::vector<std::thread> workersToJoin;
     {
         std::lock_guard<std::mutex> lock(dnsShimMutex);
         fd0 = dnsShimFd[0];
@@ -673,20 +713,50 @@ void TunnelEngine::stopDnsShim() {
         if (fd0 >= 0) shutdown(fd0, SHUT_RDWR);
         if (fd1 >= 0) shutdown(fd1, SHUT_RDWR);
         if (dnsShimThread.joinable() && dnsShimThread.get_id() != std::this_thread::get_id()) {
-            threadToJoin = std::move(dnsShimThread);
+            shimToJoin = std::move(dnsShimThread);
         }
+        workersToJoin = std::move(dnsWorkerThreads);
+        dnsWorkerThreads.clear();
+        oldRealFd = tunRealFd;
         tunRealFd = -1;
     }
-    if (threadToJoin.joinable()) {
-        try { threadToJoin.join(); } catch (...) {}
+    dnsQueueCv.notify_all();
+    if (shimToJoin.joinable()) {
+        try { shimToJoin.join(); } catch (...) {}
     }
-    /* Wait for any in-flight detached DNS query workers to finish before freeing TunnelEngine */
-    for (int i = 0; i < 120 && dnsShimQueriesInFlight.load() > 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (auto& w : workersToJoin) {
+        if (w.joinable() && w.get_id() != std::this_thread::get_id()) {
+            try { w.join(); } catch (...) {}
+        }
+    }
+    {
+        std::lock_guard<std::mutex> qlock(dnsQueueMutex);
+        dnsJobQueue.clear();
     }
     std::lock_guard<std::mutex> lock(dnsShimMutex);
     if (dnsShimFd[0] >= 0) { close(dnsShimFd[0]); dnsShimFd[0] = -1; }
     if (dnsShimFd[1] >= 0) { close(dnsShimFd[1]); dnsShimFd[1] = -1; }
+    // Close the duplicated tun0 fd that OpenVPN 3 Core never received (ownership transferred to shim)
+    if (oldRealFd >= 0) { close(oldRealFd); }
+}
+
+void TunnelEngine::dnsWorkerLoop() {
+    pthread_setname_np(pthread_self(), "ovpn-dns-work");
+    while (true) {
+        std::pair<int, std::vector<uint8_t>> job;
+        {
+            std::unique_lock<std::mutex> qlock(dnsQueueMutex);
+            dnsQueueCv.wait(qlock, [this] {
+                return !dnsShimRunning.load() || !dnsJobQueue.empty();
+            });
+            if (!dnsShimRunning.load()) {
+                break;
+            }
+            job = std::move(dnsJobQueue.front());
+            dnsJobQueue.pop_front();
+        }
+        handleInterceptedDnsPacket(job.second, job.first);
+    }
 }
 
 void TunnelEngine::handleInterceptedDnsPacket(const std::vector<uint8_t>& packet, int realFd) {
@@ -734,16 +804,14 @@ void TunnelEngine::dnsShimLoop(int realFd, int shimFd) {
             if (n > 0) {
                 size_t payloadOff = 0, payloadLen = 0;
                 if (isInterceptedDnsPacket(buf.data(), n, payloadOff, payloadLen)) {
-                    int inflight = dnsShimQueriesInFlight.fetch_add(1);
-                    if (inflight < kMaxConcurrentTunDnsQueries) {
-                        std::vector<uint8_t> pktCopy(buf.begin(), buf.begin() + n);
-                        std::thread([this, pktCopy = std::move(pktCopy), realFd]() {
-                            this->handleInterceptedDnsPacket(pktCopy, realFd);
-                            this->dnsShimQueriesInFlight.fetch_sub(1);
-                        }).detach();
-                    } else {
-                        dnsShimQueriesInFlight.fetch_sub(1);
+                    std::vector<uint8_t> pktCopy(buf.begin(), buf.begin() + n);
+                    {
+                        std::lock_guard<std::mutex> qlock(dnsQueueMutex);
+                        if (dnsJobQueue.size() < kMaxQueuedTunDnsQueries) {
+                            dnsJobQueue.emplace_back(realFd, std::move(pktCopy));
+                        }
                     }
+                    dnsQueueCv.notify_one();
                 } else {
                     (void)write(shimFd, buf.data(), static_cast<size_t>(n));
                 }
@@ -811,12 +879,12 @@ void TunnelEngine::disconnect() {
         }
     }
 
-    if (g_lwipTunnel) {
+    if (lwipTunnel) {
         for (const auto& [id, isUdp] : connsToClose) {
             if (isUdp) {
-                g_lwipTunnel->closeUdp(id);
+                lwipTunnel->closeUdp(id);
             } else {
-                g_lwipTunnel->closeTcp(id);
+                lwipTunnel->closeTcp(id);
             }
         }
     }
@@ -884,7 +952,7 @@ void TunnelEngine::destroy() {
 }
 
 int TunnelEngine::openConnection(const std::string& host, int port, long callbackId) {
-    if (!running.load() || !g_lwipTunnel) {
+    if (!running.load() || !lwipTunnel) {
         LOGE("Cannot open connection: tunnel not running");
         return -1;
     }
@@ -904,7 +972,7 @@ int TunnelEngine::openConnection(const std::string& host, int port, long callbac
 
     LOGD("Opening connection %d to %s:%d", connId, host.c_str(), port);
 
-    int result = g_lwipTunnel->connectTcp(connId, host, port);
+    int result = lwipTunnel->connectTcp(connId, host, port);
     if (result < 0) {
         LOGE("Failed to initiate TCP connection %d", connId);
         std::lock_guard<std::recursive_mutex> lock(connectionsMutex);
@@ -916,12 +984,12 @@ int TunnelEngine::openConnection(const std::string& host, int port, long callbac
 }
 
 int TunnelEngine::sendData(int connId, const uint8_t* data, int offset, int length) {
-    if (!running.load() || !g_lwipTunnel) return -1;
+    if (!running.load() || !lwipTunnel) return -1;
 
     auto conn = getConnection(connId);
     if (!conn || conn->closing.load()) return -1;
 
-    int sent = g_lwipTunnel->sendTcpData(connId, data + offset, length);
+    int sent = lwipTunnel->sendTcpData(connId, data + offset, length);
     if (sent > 0) {
         bytesOut.fetch_add(sent);
     }
@@ -929,8 +997,8 @@ int TunnelEngine::sendData(int connId, const uint8_t* data, int offset, int leng
 }
 
 void TunnelEngine::acknowledgeData(int connId, int length) {
-    if (!running.load() || !g_lwipTunnel || length <= 0) return;
-    g_lwipTunnel->acknowledgeTcpData(connId, length);
+    if (!running.load() || !lwipTunnel || length <= 0) return;
+    lwipTunnel->acknowledgeTcpData(connId, length);
 }
 
 void TunnelEngine::closeConnection(int connId) {
@@ -946,8 +1014,8 @@ void TunnelEngine::closeConnection(int connId) {
 
     if (conn->closing.exchange(true)) return; /* Already closing */
 
-    if (g_lwipTunnel) {
-        g_lwipTunnel->closeTcp(connId);
+    if (lwipTunnel) {
+        lwipTunnel->closeTcp(connId);
     }
 
     {
@@ -957,7 +1025,7 @@ void TunnelEngine::closeConnection(int connId) {
 }
 
 int TunnelEngine::openUdpConnection(long callbackId) {
-    if (!running.load() || !g_lwipTunnel) {
+    if (!running.load() || !lwipTunnel) {
         LOGE("Cannot open UDP connection: tunnel not running");
         return -1;
     }
@@ -974,7 +1042,7 @@ int TunnelEngine::openUdpConnection(long callbackId) {
         connections[connId] = conn;
     }
 
-    int result = g_lwipTunnel->openUdp(connId);
+    int result = lwipTunnel->openUdp(connId);
     if (result < 0) {
         LOGE("Failed to open lwIP UDP for connId %d", connId);
         std::lock_guard<std::recursive_mutex> lock(connectionsMutex);
@@ -986,12 +1054,12 @@ int TunnelEngine::openUdpConnection(long callbackId) {
 }
 
 int TunnelEngine::sendUdpData(int connId, const std::string& host, int port, const uint8_t* data, int offset, int length) {
-    if (!running.load() || !g_lwipTunnel) return -1;
+    if (!running.load() || !lwipTunnel) return -1;
 
     auto conn = getConnection(connId);
     if (!conn || conn->closing.load()) return -1;
 
-    int sent = g_lwipTunnel->sendUdpData(connId, host, port, data + offset, length);
+    int sent = lwipTunnel->sendUdpData(connId, host, port, data + offset, length);
     if (sent > 0) {
         bytesOut.fetch_add(sent);
     }
@@ -1011,8 +1079,8 @@ void TunnelEngine::closeUdpConnection(int connId) {
 
     if (conn->closing.exchange(true)) return;
 
-    if (g_lwipTunnel) {
-        g_lwipTunnel->closeUdp(connId);
+    if (lwipTunnel) {
+        lwipTunnel->closeUdp(connId);
     }
 
     {
@@ -1022,8 +1090,8 @@ void TunnelEngine::closeUdpConnection(int connId) {
 }
 
 std::string TunnelEngine::resolveHostname(const std::string& hostname) {
-    if (!running.load() || !g_lwipTunnel) return "";
-    return g_lwipTunnel->resolveHost(hostname);
+    if (!running.load() || !lwipTunnel) return "";
+    return lwipTunnel->resolveHost(hostname);
 }
 
 std::shared_ptr<TunnelConnection> TunnelEngine::getConnection(int connId) {
@@ -1069,8 +1137,8 @@ void TunnelEngine::onLwipError(int connId, const std::string& error) {
 }
 
 void TunnelEngine::startLwip() {
-    g_lwipTunnel = std::make_unique<LwipTunnel>(this);
-    if (!g_lwipTunnel->init(tunFd[1])) {
+    lwipTunnel = std::make_unique<LwipTunnel>(this);
+    if (!lwipTunnel->init(tunFd[1])) {
         LOGE("Failed to initialize lwIP");
         callbacks.stateChanged(4, "Failed to initialize network stack");
         return;
@@ -1083,7 +1151,7 @@ void TunnelEngine::startLwip() {
         d1 = !customDns1.empty() ? customDns1 : "1.1.1.1";
         d2 = !customDns2.empty() ? customDns2 : "8.8.8.8";
     }
-    g_lwipTunnel->configure("10.8.0.2", 24, "10.8.0.1", d1, d2, 1500);
+    lwipTunnel->configure("10.8.0.2", 24, "10.8.0.1", d1, d2, 1500);
 
     /* Start lwIP event loop thread */
     lwipThread = std::thread(&TunnelEngine::lwipEventLoop, this);
@@ -1093,9 +1161,9 @@ void TunnelEngine::stopLwip() {
     if (lwipThread.joinable()) {
         try { lwipThread.join(); } catch (...) {}
     }
-    if (g_lwipTunnel) {
-        g_lwipTunnel->shutdown();
-        g_lwipTunnel.reset();
+    if (lwipTunnel) {
+        lwipTunnel->shutdown();
+        lwipTunnel.reset();
     }
 }
 
@@ -1118,9 +1186,9 @@ void TunnelEngine::lwipEventLoop() {
             }
 
             /* Process incoming IP packets from tun fd and TCP timers */
-            if (g_lwipTunnel) {
-                g_lwipTunnel->processIncomingPackets();
-                g_lwipTunnel->poll();
+            if (lwipTunnel) {
+                lwipTunnel->processIncomingPackets();
+                lwipTunnel->poll();
             }
         }
     } catch (const std::exception& e) {

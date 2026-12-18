@@ -144,10 +144,22 @@ class TunnelDnsResolverTest {
 
     @Test
     fun resolveDomain_cachesPositiveAndNegativeResults() {
+        var transientFail = true
         val transport = FakeTransport(
             udpHandler = { _, _, q ->
                 val parsed = DnsWireCodec.parseQuestion(q)
-                if (parsed?.domain == "cached.test") buildAResponse(q, "10.20.30.40", ttlSeconds = 300) else null
+                when (parsed?.domain) {
+                    "cached.test" -> buildAResponse(q, "10.20.30.40", ttlSeconds = 300)
+                    "transient.test" -> if (transientFail) null else buildAResponse(q, "10.20.30.50")
+                    "nxdomain.test" -> {
+                        val resp = buildAResponse(q, "0.0.0.0")
+                        // Turn into NXDOMAIN (rcode=3, ANCOUNT=0)
+                        resp[3] = (0x83).toByte()
+                        resp[6] = 0x00; resp[7] = 0x00
+                        resp.copyOf(q.size)
+                    }
+                    else -> null
+                }
             }
         )
         val cfg = DnsConfig(
@@ -156,13 +168,21 @@ class TunnelDnsResolverTest {
         )
         val resolver = TunnelDnsResolver(cfg, transport)
 
+        // Positive cache
         assertEquals("10.20.30.40", resolver.resolveDomain("cached.test"))
         assertEquals("10.20.30.40", resolver.resolveDomain("cached.test"))
         assertEquals("Positive result should be cached", 1, transport.udpCalls.size)
 
-        assertNull(resolver.resolveDomain("missing.test"))
-        assertNull(resolver.resolveDomain("missing.test"))
-        assertEquals("Negative result should be cached", 2, transport.udpCalls.size)
+        // Authoritative NXDOMAIN should be negative-cached
+        assertNull(resolver.resolveDomain("nxdomain.test"))
+        assertNull(resolver.resolveDomain("nxdomain.test"))
+        assertEquals("Authoritative NXDOMAIN should be cached", 2, transport.udpCalls.size)
+
+        // Transport failure (null) must NOT be negative-cached
+        assertNull(resolver.resolveDomain("transient.test"))
+        transientFail = false
+        assertEquals("10.20.30.50", resolver.resolveDomain("transient.test"))
+        assertEquals("Transport failure must be retried immediately", 4, transport.udpCalls.size)
     }
 
     @Test

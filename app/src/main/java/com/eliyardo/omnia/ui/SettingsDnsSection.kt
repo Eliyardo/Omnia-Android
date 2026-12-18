@@ -2,7 +2,6 @@ package com.eliyardo.omnia.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -11,7 +10,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -32,42 +30,38 @@ import com.eliyardo.omnia.settings.AppSettings
 @Composable
 fun SettingsDnsSection(
     dnsProvider: String,
-    customDnsProtocol: String,
     customDnsPrimary: String,
     customDnsSecondary: String,
-    customDnsBootstrapProtocol: String,
     customDnsBootstrap: String,
     onProviderChange: (String) -> Unit,
     onProtocolChange: (String) -> Unit,
     onEndpointsChange: (String, String) -> Unit,
     onBootstrapChange: (String, String) -> Unit
 ) {
-    val activeProtocol = DnsProtocol.fromId(customDnsProtocol)
-    val bootstrapProto = DnsProtocol.fromId(customDnsBootstrapProtocol).let {
-        if (it == DnsProtocol.TCP) DnsProtocol.TCP else DnsProtocol.UDP
-    }
-
     var primaryText by remember(customDnsPrimary) { mutableStateOf(customDnsPrimary) }
     var secondaryText by remember(customDnsSecondary) { mutableStateOf(customDnsSecondary) }
     var bootstrapText by remember(customDnsBootstrap) { mutableStateOf(customDnsBootstrap) }
+    var lastValidPrimary by remember(customDnsPrimary) { mutableStateOf(customDnsPrimary) }
+    var lastValidSecondary by remember(customDnsSecondary) { mutableStateOf(customDnsSecondary) }
 
-    val parsedPrimary = remember(primaryText, activeProtocol) {
-        DnsEndpoint.parse(primaryText, activeProtocol)
+    val parsedPrimary = remember(primaryText) { DnsEndpoint.parseAuto(primaryText) }
+    val parsedSecondary = remember(secondaryText) {
+        if (secondaryText.isBlank()) null else DnsEndpoint.parseAuto(secondaryText)
     }
-    val parsedSecondary = remember(secondaryText, activeProtocol) {
-        if (secondaryText.isBlank()) null else DnsEndpoint.parse(secondaryText, activeProtocol)
-    }
-    val parsedBootstrap = remember(bootstrapText, bootstrapProto) {
-        if (bootstrapText.isBlank()) null else DnsEndpoint.parse(bootstrapText, bootstrapProto)
+    val parsedBootstrap = remember(bootstrapText) {
+        if (bootstrapText.isBlank()) null else DnsEndpoint.parseBootstrapAuto(bootstrapText)
     }
 
     val primaryError = primaryText.isNotBlank() && parsedPrimary == null
     val secondaryError = secondaryText.isNotBlank() && parsedSecondary == null
     val bootstrapError = bootstrapText.isNotBlank() && parsedBootstrap == null
 
-    val needsBootstrap = (activeProtocol == DnsProtocol.DOH || activeProtocol == DnsProtocol.DOT) &&
-        ((parsedPrimary != null && !parsedPrimary.isIpLiteral) ||
-            (parsedSecondary != null && !parsedSecondary.isIpLiteral))
+    val needsBootstrap = (parsedPrimary != null &&
+        (parsedPrimary.protocol == DnsProtocol.DOH || parsedPrimary.protocol == DnsProtocol.DOT) &&
+        !parsedPrimary.isIpLiteral) ||
+        (parsedSecondary != null &&
+            (parsedSecondary.protocol == DnsProtocol.DOH || parsedSecondary.protocol == DnsProtocol.DOT) &&
+            !parsedSecondary.isIpLiteral)
 
     SettingsSectionCard(
         icon = Icons.Default.Dns,
@@ -83,7 +77,7 @@ fun SettingsDnsSection(
             Triple(
                 AppSettings.DNS_PROVIDER_CUSTOM,
                 "Custom DNS",
-                "Plain UDP, Plain TCP, DoH, or DoT with optional port"
+                "Plain UDP, Plain TCP, DoH, or DoT"
             )
         )
 
@@ -97,37 +91,6 @@ fun SettingsDnsSection(
 
         if (dnsProvider == AppSettings.DNS_PROVIDER_CUSTOM) {
             Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Protocol",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val chips = listOf(
-                    DnsProtocol.UDP to "UDP",
-                    DnsProtocol.TCP to "TCP",
-                    DnsProtocol.DOH to "DoH",
-                    DnsProtocol.DOT to "DoT"
-                )
-                chips.forEach { (proto, shortLabel) ->
-                    FilterChip(
-                        selected = activeProtocol == proto,
-                        onClick = { onProtocolChange(proto.id) },
-                        label = { Text(shortLabel) }
-                    )
-                }
-            }
-
-            val placeholder = when (activeProtocol) {
-                DnsProtocol.UDP -> "e.g. 1.1.1.1 or 1.1.1.1:5353 (default :53)"
-                DnsProtocol.TCP -> "e.g. 1.1.1.1 or 1.1.1.1:5353 (default :53)"
-                DnsProtocol.DOH -> "e.g. https://dns.quad9.net/dns-query or 1.1.1.1"
-                DnsProtocol.DOT -> "e.g. tls://dns.quad9.net or 1.1.1.1:853"
-            }
-
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -136,12 +99,15 @@ fun SettingsDnsSection(
                     value = primaryText,
                     onValueChange = { v ->
                         primaryText = v
-                        if (v.isBlank() || DnsEndpoint.parse(v, activeProtocol) != null) {
-                            onEndpointsChange(v.trim(), secondaryText.trim())
+                        val parsed = DnsEndpoint.parseAuto(v)
+                        if (v.isBlank() || parsed != null) {
+                            lastValidPrimary = v.trim()
+                            parsed?.let { onProtocolChange(it.protocol.id) }
+                            onEndpointsChange(lastValidPrimary, lastValidSecondary)
                         }
                     },
-                    label = { Text("Primary DNS (${activeProtocol.label})") },
-                    placeholder = { Text(placeholder) },
+                    label = { Text("Primary DNS") },
+                    placeholder = { Text("1.1.1.1, tcp://1.1.1.1, dot://host, https://...") },
                     isError = primaryError,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -153,8 +119,9 @@ fun SettingsDnsSection(
                     value = secondaryText,
                     onValueChange = { v ->
                         secondaryText = v
-                        if (v.isBlank() || DnsEndpoint.parse(v, activeProtocol) != null) {
-                            onEndpointsChange(primaryText.trim(), v.trim())
+                        if (v.isBlank() || DnsEndpoint.parseAuto(v) != null) {
+                            lastValidSecondary = v.trim()
+                            onEndpointsChange(lastValidPrimary, lastValidSecondary)
                         }
                     },
                     label = { Text("Secondary DNS (Optional)") },
@@ -168,21 +135,14 @@ fun SettingsDnsSection(
             }
 
             if (primaryError || secondaryError) {
-                val errHint = when (activeProtocol) {
-                    DnsProtocol.UDP, DnsProtocol.TCP ->
-                        "Plain ${activeProtocol.name} requires an IPv4/IPv6 address (optional :port) to prevent bootstrap leaks."
-                    DnsProtocol.DOH ->
-                        "Enter a valid domain, https://host[:port][/path], or IP[:port]."
-                    DnsProtocol.DOT ->
-                        "Enter a valid domain, tls://host[:port], or IP[:port]."
-                }
                 Text(
-                    text = errHint,
+                    text = "Syntax: ip[:port] (UDP), tcp://ip[:port] (TCP), domain[:port] or dot://host[:port] (DoT), https://host[:port][/path] (DoH).",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(start = 4.dp, top = 2.dp)
                 )
-            } else if (parsedPrimary != null) {
+            }
+            if (parsedPrimary != null && !secondaryError) {
                 Text(
                     text = "Active: ${parsedPrimary.formatDisplay()}" +
                         (parsedSecondary?.let { " · Fallback: ${it.formatDisplay()}" } ?: ""),
@@ -209,32 +169,24 @@ fun SettingsDnsSection(
                             fontWeight = FontWeight.Medium
                         )
                         Text(
-                            text = "Leave blank to resolve the DoH/DoT domain using OpenVPN server-pushed DNS strictly inside the tunnel (prevents ISP DNS leaks).",
+                            text = "Leave blank to resolve the DoH/DoT domain using OpenVPN server-pushed DNS.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = bootstrapProto == DnsProtocol.UDP,
-                                onClick = { onBootstrapChange(DnsProtocol.UDP.id, bootstrapText.trim()) },
-                                label = { Text("Bootstrap UDP") }
-                            )
-                            FilterChip(
-                                selected = bootstrapProto == DnsProtocol.TCP,
-                                onClick = { onBootstrapChange(DnsProtocol.TCP.id, bootstrapText.trim()) },
-                                label = { Text("Bootstrap TCP") }
-                            )
-                        }
                         OutlinedTextField(
                             value = bootstrapText,
                             onValueChange = { v ->
                                 bootstrapText = v
-                                if (v.isBlank() || DnsEndpoint.parse(v, bootstrapProto) != null) {
-                                    onBootstrapChange(bootstrapProto.id, v.trim())
+                                val parsed = DnsEndpoint.parseBootstrapAuto(v)
+                                if (v.isBlank() || parsed != null) {
+                                    onBootstrapChange(
+                                        parsed?.protocol?.id ?: DnsProtocol.UDP.id,
+                                        v.trim()
+                                    )
                                 }
                             },
-                            label = { Text("Bootstrap IP[:port] (Optional)") },
-                            placeholder = { Text("Blank = server-pushed DNS inside tunnel") },
+                            label = { Text("Bootstrap DNS (Optional)") },
+                            placeholder = { Text("ip[:port] or tcp://ip[:port]") },
                             isError = bootstrapError,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -243,7 +195,7 @@ fun SettingsDnsSection(
                         )
                         if (bootstrapError) {
                             Text(
-                                text = "Bootstrap DNS must be a valid IPv4/IPv6 address with optional :port.",
+                                text = "Enter a valid IP[:port] (UDP) or tcp://IP[:port] (TCP).",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error
                             )

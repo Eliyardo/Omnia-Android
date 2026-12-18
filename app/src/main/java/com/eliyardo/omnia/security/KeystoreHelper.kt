@@ -151,7 +151,7 @@ object KeystoreHelper {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         val secretKey = getOrCreateKey(alias)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey)
-        val iv = cipher.iv ?: ByteArray(GCM_IV_LENGTH).also { SecureRandom().nextBytes(it) }
+        val iv = cipher.iv ?: throw IllegalStateException("Android Keystore did not return a GCM IV")
         aad?.let { cipher.updateAAD(it) }
         val cipherText = cipher.doFinal(plainBytes)
         val result = ByteArray(iv.size + cipherText.size)

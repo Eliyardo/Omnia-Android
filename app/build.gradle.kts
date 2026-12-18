@@ -11,9 +11,9 @@ android {
     compileSdk = 35
 
     val vCode = (project.findProperty("versionCode") as? String)?.toIntOrNull()
-        ?: System.getenv("VERSION_CODE")?.toIntOrNull() ?: 10300
+        ?: System.getenv("VERSION_CODE")?.toIntOrNull() ?: 10301
     val vName = (project.findProperty("versionName") as? String)
-        ?: System.getenv("VERSION_NAME") ?: "1.3.0"
+        ?: System.getenv("VERSION_NAME") ?: "1.3.1"
 
     defaultConfig {
         applicationId = "com.eliyardo.omnia"
@@ -58,7 +58,11 @@ android {
             )
             ksFile.inputStream().use { ks.load(it, releaseStorePassword!!.toCharArray()) }
             val aliases = ks.aliases().toList()
+            val requireStrictSigning = System.getenv("REQUIRE_RELEASE_SIGNING") == "true"
             if (releaseKeyAlias.isNullOrBlank() || !ks.containsAlias(releaseKeyAlias)) {
+                if (requireStrictSigning) {
+                    throw GradleException("REQUIRE_RELEASE_SIGNING=true, but KEY_ALIAS is missing or not found in keystore.")
+                }
                 val matching = aliases.firstOrNull { a -> ks.isKeyEntry(a) } ?: aliases.firstOrNull()
                 if (matching != null) {
                     releaseKeyAlias = matching

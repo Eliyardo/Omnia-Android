@@ -123,30 +123,31 @@ class AppSettings(private val context: Context) {
         }
 
         /**
-         * Resolves custom DNS settings into a typed [DnsConfig].
-         * Returns null when [provider] is [DNS_PROVIDER_SERVER] (use OpenVPN server-pushed DNS)
-         * or when custom primary endpoint is blank/invalid.
+         * Resolves custom DNS settings into a typed [DnsConfig] using syntax auto-detection:
+         * - `ip` or `ip:port` or `udp://ip[:port]` -> Plain UDP (default :53)
+         * - `tcp://ip[:port]` -> Plain TCP (default :53)
+         * - `domain[:port]` or `dot://host[:port]` or `tls://host[:port]` -> DoT (default :853)
+         * - `https://host[:port][/path]` -> DoH (default :443, path /dns-query)
+         *
+         * Returns null when [provider] is [DNS_PROVIDER_SERVER] or when primary is blank/invalid.
          */
         fun resolveCustomDnsConfig(
             provider: String,
-            protocolId: String,
+            protocolId: String = "",
             customPrimary: String,
             customSecondary: String,
-            bootstrapProtocolId: String,
-            bootstrapRaw: String
+            bootstrapProtocolId: String = "",
+            bootstrapRaw: String = ""
         ): DnsConfig? {
             if (provider != DNS_PROVIDER_CUSTOM) return null
-            val protocol = DnsProtocol.fromId(protocolId)
-            val primary = DnsEndpoint.parse(customPrimary, protocol) ?: return null
+            val primary = DnsEndpoint.parseAuto(customPrimary) ?: return null
             val secondary = customSecondary.trim().takeIf { it.isNotEmpty() }
-                ?.let { DnsEndpoint.parse(it, protocol) }
-            val bootstrapProtocol = DnsProtocol.fromId(bootstrapProtocolId).let {
-                if (it == DnsProtocol.TCP) DnsProtocol.TCP else DnsProtocol.UDP
-            }
+                ?.let { DnsEndpoint.parseAuto(it) }
             val bootstrapEndpoint = bootstrapRaw.trim().takeIf { it.isNotEmpty() }
-                ?.let { DnsEndpoint.parse(it, bootstrapProtocol) }
+                ?.let { DnsEndpoint.parseBootstrapAuto(it) }
+            val bootstrapProtocol = bootstrapEndpoint?.protocol ?: DnsProtocol.UDP
             return DnsConfig(
-                protocol = protocol,
+                protocol = primary.protocol,
                 primary = primary,
                 secondary = secondary,
                 bootstrapProtocol = bootstrapProtocol,

@@ -99,12 +99,11 @@ class OmniaTileService : TileService() {
 
         // Currently disconnected -> Connect with active profile
         serviceScope.launch {
-            val (active, isTun, content) = withContext(Dispatchers.IO) {
+            val (active, isTun) = withContext(Dispatchers.IO) {
                 profileManager.awaitLoaded()
                 val active = profileManager.activeProfile.value
                 val isTun = settings.tunnelMode.first() == AppSettings.TUNNEL_MODE_TUN
-                val content = active?.let { profileManager.getProfileContent(it.id) }
-                Triple(active, isTun, content)
+                Pair(active, isTun)
             }
 
             if (active == null) {
@@ -114,6 +113,15 @@ class OmniaTileService : TileService() {
                 }
                 launchActivityAndCollapseTile(launchIntent)
                 Toast.makeText(applicationContext, "Please select an Omnia profile first", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+
+            if (active.isCorrupted) {
+                Toast.makeText(
+                    applicationContext,
+                    "Selected profile is corrupted (${active.decryptionError ?: "decryption failed"}). Please re-import it.",
+                    Toast.LENGTH_SHORT
+                ).show()
                 return@launch
             }
 
@@ -138,6 +146,9 @@ class OmniaTileService : TileService() {
                 }
             }
 
+            val content = withContext(Dispatchers.IO) {
+                profileManager.getProfileContent(active.id)
+            }
             if (content.isNullOrBlank()) {
                 Toast.makeText(applicationContext, "Profile content unavailable", Toast.LENGTH_SHORT).show()
                 return@launch

@@ -107,7 +107,7 @@ class DnsEndpointTest {
         )
 
         val cfg = AppSettings.resolveCustomDnsConfig(
-            AppSettings.DNS_PROVIDER_CUSTOM, "doh", "dns.quad9.net", "9.9.9.9", "tcp", "1.1.1.1:5353"
+            AppSettings.DNS_PROVIDER_CUSTOM, "doh", "dns.quad9.net", "9.9.9.9", "tcp", "tcp://1.1.1.1:5353"
         )
         assertNotNull(cfg)
         assertTrue(cfg!!.requiresBootstrap)
@@ -122,5 +122,57 @@ class DnsEndpointTest {
         assertNotNull(noBoot)
         assertTrue(noBoot!!.requiresBootstrap)
         assertNull(noBoot.bootstrapEndpoint)
+    }
+
+    @Test
+    fun parseAuto_detectsProtocolFromSyntax() {
+        val udpIp = DnsEndpoint.parseAuto("1.1.1.1")
+        assertNotNull(udpIp)
+        assertEquals(DnsProtocol.UDP, udpIp!!.protocol)
+        assertEquals(53, udpIp.port)
+
+        val udpIpPort = DnsEndpoint.parseAuto("9.9.9.9:5353")
+        assertNotNull(udpIpPort)
+        assertEquals(DnsProtocol.UDP, udpIpPort!!.protocol)
+        assertEquals(5353, udpIpPort.port)
+
+        val tcp = DnsEndpoint.parseAuto("tcp://1.1.1.1:5353")
+        assertNotNull(tcp)
+        assertEquals(DnsProtocol.TCP, tcp!!.protocol)
+        assertEquals(5353, tcp.port)
+        assertNull(DnsEndpoint.parseAuto("tcp://dns.google"))
+
+        val dotDomain = DnsEndpoint.parseAuto("dns.quad9.net")
+        assertNotNull(dotDomain)
+        assertEquals(DnsProtocol.DOT, dotDomain!!.protocol)
+        assertEquals(853, dotDomain.port)
+
+        val dotScheme = DnsEndpoint.parseAuto("dot://one.one.one.one:8853")
+        assertNotNull(dotScheme)
+        assertEquals(DnsProtocol.DOT, dotScheme!!.protocol)
+        assertEquals(8853, dotScheme.port)
+
+        val doh = DnsEndpoint.parseAuto("https://dns.quad9.net/dns-query")
+        assertNotNull(doh)
+        assertEquals(DnsProtocol.DOH, doh!!.protocol)
+        assertEquals(443, doh.port)
+        assertEquals("/dns-query", doh.path)
+    }
+
+    @Test
+    fun parseBootstrapAuto_acceptsOnlyUdpAndTcpIps() {
+        val udpBoot = DnsEndpoint.parseBootstrapAuto("1.1.1.1:5353")
+        assertNotNull(udpBoot)
+        assertEquals(DnsProtocol.UDP, udpBoot!!.protocol)
+        assertEquals(5353, udpBoot.port)
+
+        val tcpBoot = DnsEndpoint.parseBootstrapAuto("tcp://9.9.9.9")
+        assertNotNull(tcpBoot)
+        assertEquals(DnsProtocol.TCP, tcpBoot!!.protocol)
+        assertEquals(53, tcpBoot.port)
+
+        assertNull(DnsEndpoint.parseBootstrapAuto("dns.google"))
+        assertNull(DnsEndpoint.parseBootstrapAuto("https://1.1.1.1/dns-query"))
+        assertNull(DnsEndpoint.parseBootstrapAuto("dot://1.1.1.1"))
     }
 }

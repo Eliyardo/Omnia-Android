@@ -1,11 +1,14 @@
 package com.eliyardo.omnia.proxy
 
 import android.util.Log
+import com.eliyardo.omnia.BuildConfig
 import com.eliyardo.omnia.settings.AppSettings
 import com.eliyardo.omnia.tunnel.TunnelEngine
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -210,7 +213,7 @@ class Socks5Server(
         clientOutput: OutputStream,
         request: Socks5Request
     ) {
-        Log.d(tag, "CONNECT ${request.destAddress}:${request.destPort}")
+        if (BuildConfig.DEBUG) Log.d(tag, "CONNECT ${request.destAddress}:${request.destPort}")
 
         val host = if (request.addressType == ATYP_DOMAIN) {
             resolveTargetHost(request.destAddress) ?: run {
@@ -284,7 +287,15 @@ class Socks5Server(
         val associationClosed = AtomicBoolean(false)
         val clientUdpEndpoint = AtomicReference<InetSocketAddress?>(null)
         val lastActivityTime = AtomicLong(System.currentTimeMillis())
-        val udpDnsCache = ConcurrentHashMap<String, String>()
+        val udpDnsCache = java.util.Collections.synchronizedMap(
+            object : java.util.LinkedHashMap<String, Pair<String, Long>>(64, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, Long>>?): Boolean {
+                    return size > 256
+                }
+            }
+        )
+        val udpDnsSemaphore = Semaphore(8)
+        val udpDnsCacheTtlMs = 60_000L
 
         val udpCallback = object : TunnelEngine.TunnelUdpCallback {
             override fun onUdpDataReceived(
@@ -405,23 +416,31 @@ class Socks5Server(
                                 val payloadLen = len - dataOffset
                                 if (dstPort <= 0 || payloadLen < 0) continue
 
-                                val cachedIp = udpDnsCache[domain]
+                                val resolver = if (remoteDns) customDnsResolver else null
+                                val now = System.currentTimeMillis()
+                                val cachedIp = if (resolver == null) {
+                                    udpDnsCache[domain]?.takeIf { now < it.second }?.first
+                                } else null
                                 if (cachedIp != null) {
                                     tunnelEngine.sendUdpData(connId, cachedIp, dstPort, inBuf, dataOffset, payloadLen)
                                 } else {
-                                    // Resolve asynchronously so slow DNS never stalls other UDP packets
+                                    // Resolve asynchronously with bounded concurrency so bursts never stall Dispatchers.IO
                                     val payloadCopy = inBuf.copyOfRange(dataOffset, len)
                                     launch(Dispatchers.IO) {
-                                        val resolved = if (remoteDns) {
-                                            val resolver = customDnsResolver
-                                            if (resolver != null) resolver.resolveDomain(domain)
-                                            else tunnelEngine.resolveHostname(domain)
-                                        } else {
-                                            try { InetAddress.getByName(domain).hostAddress } catch (_: Exception) { null }
-                                        }
-                                        if (!resolved.isNullOrEmpty() && !associationClosed.get()) {
-                                            udpDnsCache[domain] = resolved
-                                            tunnelEngine.sendUdpData(connId, resolved, dstPort, payloadCopy, 0, payloadCopy.size)
+                                        udpDnsSemaphore.withPermit {
+                                            if (associationClosed.get()) return@withPermit
+                                            val resolved = if (remoteDns) {
+                                                if (resolver != null) resolver.resolveDomain(domain)
+                                                else tunnelEngine.resolveHostname(domain)
+                                            } else {
+                                                try { InetAddress.getByName(domain).hostAddress } catch (_: Exception) { null }
+                                            }
+                                            if (!resolved.isNullOrEmpty() && !associationClosed.get()) {
+                                                if (resolver == null) {
+                                                    udpDnsCache[domain] = resolved to (System.currentTimeMillis() + udpDnsCacheTtlMs)
+                                                }
+                                                tunnelEngine.sendUdpData(connId, resolved, dstPort, payloadCopy, 0, payloadCopy.size)
+                                            }
                                         }
                                     }
                                 }

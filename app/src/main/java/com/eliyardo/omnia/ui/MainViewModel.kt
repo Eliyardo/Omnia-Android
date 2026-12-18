@@ -348,7 +348,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             t.printStackTrace(pw)
             val logContent = "ViewModel Crash: ${t.message}\n$sw"
             OmniaApp.writeCrashLog(getApplication(), logContent)
-            _crashLog.value = logContent.take(OmniaApp.MAX_CRASH_LOG_BYTES)
+            val bytes = logContent.toByteArray(Charsets.UTF_8)
+            _crashLog.value = if (bytes.size > OmniaApp.MAX_CRASH_LOG_BYTES) {
+                String(bytes, 0, OmniaApp.MAX_CRASH_LOG_BYTES, Charsets.UTF_8)
+            } else {
+                logContent
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to write crash log", e)
         }
@@ -365,17 +370,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnect() {
         val context = getApplication<Application>()
-        try {
+        val intentSent = try {
             val intent = ProxyVpnService.createDisconnectIntent(context)
-            context.startService(intent)
+            context.startService(intent) != null
         } catch (e: Exception) {
             Log.e(TAG, "Failed sending disconnect intent", e)
+            false
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                service?.disconnect()
-            } catch (e: Exception) {
-                Log.e(TAG, "Error requesting service disconnect", e)
+        if (!intentSent) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    service?.disconnect()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error requesting service disconnect", e)
+                }
             }
         }
     }

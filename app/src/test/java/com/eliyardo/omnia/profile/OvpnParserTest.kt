@@ -275,4 +275,19 @@ class OvpnParserTest {
         assertTrue("Should warn about missing remote-cert-tls or verify-x509-name",
             result.warnings.any { it.contains("remote-cert-tls") || it.contains("verify-x509-name") })
     }
+
+    @Test
+    fun testUnclosedInlineBlockIsRejected() {
+        val badProfile = """
+            client
+            dev tun
+            remote vpn.example.com 1194
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIIB...
+        """.trimIndent()
+        val result = parser.parse(badProfile, "unclosed.ovpn")
+        assertNull(result.profile)
+        assertTrue(result.errors.any { it.contains("Unclosed inline block", ignoreCase = true) })
+    }
 }

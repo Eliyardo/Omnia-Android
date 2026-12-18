@@ -78,23 +78,40 @@ class DnsPolicyTest {
         assertNull(
             AppSettings.resolveCustomDnsConfig(
                 provider = AppSettings.DNS_PROVIDER_CUSTOM,
-                protocolId = "udp",
-                customPrimary = "dns.google",
-                customSecondary = "",
-                bootstrapProtocolId = "udp",
-                bootstrapRaw = ""
+                customPrimary = "udp://dns.google",
+                customSecondary = ""
             )
         )
         assertNull(
             AppSettings.resolveCustomDnsConfig(
                 provider = AppSettings.DNS_PROVIDER_CUSTOM,
-                protocolId = "tcp",
-                customPrimary = "one.one.one.one",
-                customSecondary = "",
-                bootstrapProtocolId = "tcp",
-                bootstrapRaw = ""
+                customPrimary = "tcp://one.one.one.one",
+                customSecondary = ""
             )
         )
+        val bareDomain = AppSettings.resolveCustomDnsConfig(
+            provider = AppSettings.DNS_PROVIDER_CUSTOM,
+            customPrimary = "dns.google",
+            customSecondary = ""
+        )
+        assertNotNull(bareDomain)
+        assertEquals(DnsProtocol.DOT, bareDomain!!.primary.protocol)
+    }
+
+    @Test
+    fun testCustomDnsConfigAutoDetectsMixedProtocols() {
+        val cfg = AppSettings.resolveCustomDnsConfig(
+            provider = AppSettings.DNS_PROVIDER_CUSTOM,
+            customPrimary = "https://dns.quad9.net/dns-query",
+            customSecondary = "1.1.1.1",
+            bootstrapRaw = "tcp://9.9.9.9"
+        )
+        assertNotNull(cfg)
+        assertEquals(DnsProtocol.DOH, cfg!!.primary.protocol)
+        assertEquals(DnsProtocol.UDP, cfg.secondary!!.protocol)
+        assertEquals(DnsProtocol.TCP, cfg.bootstrapEndpoint!!.protocol)
+        assertEquals("9.9.9.9", cfg.bootstrapEndpoint!!.host)
+        assertEquals(53, cfg.bootstrapEndpoint!!.port)
     }
 
     @Test
