@@ -290,4 +290,30 @@ class OvpnParserTest {
         assertNull(result.profile)
         assertTrue(result.errors.any { it.contains("Unclosed inline block", ignoreCase = true) })
     }
+
+    @Test
+    fun testEncryptedPrivateKeyAndStaticChallengeDetected() {
+        val profileText = """
+            client
+            dev tun
+            remote vpn.example.com 1194
+            static-challenge "Enter OTP code" 1
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIIB...
+            -----END CERTIFICATE-----
+            </ca>
+            <key>
+            -----BEGIN ENCRYPTED PRIVATE KEY-----
+            MIIFD...
+            -----END ENCRYPTED PRIVATE KEY-----
+            </key>
+        """.trimIndent()
+        val result = parser.parse(profileText, "mfa.ovpn")
+        assertNotNull(result.profile)
+        val p = result.profile!!
+        assertTrue(p.requiresPrivateKeyPassphrase)
+        assertEquals("Enter OTP code", p.staticChallenge)
+        assertTrue(p.staticChallengeEcho)
+    }
 }

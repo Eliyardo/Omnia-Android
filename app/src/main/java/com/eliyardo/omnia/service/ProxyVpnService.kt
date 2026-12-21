@@ -3,8 +3,10 @@ package com.eliyardo.omnia.service
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -30,6 +32,7 @@ import com.eliyardo.omnia.proxy.HttpProxyServer
 import com.eliyardo.omnia.proxy.Socks5Server
 import com.eliyardo.omnia.settings.AppSettings
 import com.eliyardo.omnia.tunnel.TunnelEngine
+import com.eliyardo.omnia.tunnel.TunnelLogBuffer
 import com.eliyardo.omnia.tunnel.TunnelState
 import com.eliyardo.omnia.tunnel.ProxyState
 import com.eliyardo.omnia.ui.MainActivity
@@ -62,14 +65,20 @@ class ProxyVpnService : VpnService() {
             profileId: String,
             profileContent: String? = null,
             username: String? = null,
-            password: String? = null
+            password: String? = null,
+            privateKeyPassword: String? = null,
+            challengeResponse: String? = null,
+            dynamicChallengeCookie: String? = null
         ): Intent {
             // Stage secrets in-memory so they never cross Binder/system boundaries
             ConnectionSessionHolder.stageSession(
                 profileId = profileId,
                 profileContent = profileContent,
                 username = username,
-                password = password
+                password = password,
+                privateKeyPassword = privateKeyPassword,
+                challengeResponse = challengeResponse,
+                dynamicChallengeCookie = dynamicChallengeCookie
             )
             return Intent(context, ProxyVpnService::class.java).apply {
                 action = ACTION_CONNECT
@@ -98,6 +107,11 @@ class ProxyVpnService : VpnService() {
 
     private val _proxyState = MutableStateFlow(ProxyState())
     val proxyState: StateFlow<ProxyState> = _proxyState.asStateFlow()
+
+    private val _captivePortalDetected = MutableStateFlow(false)
+    val captivePortalDetected: StateFlow<Boolean> = _captivePortalDetected.asStateFlow()
+
+    private var screenReceiver: BroadcastReceiver? = null
 
     // Cached settings with @Volatile for safe cross-thread memory visibility
     @Volatile private var cachedTunnelMode: String = AppSettings.TUNNEL_MODE_TUN
@@ -132,10 +146,15 @@ class ProxyVpnService : VpnService() {
     @Volatile private var cachedSplitTunnelEnabled: Boolean = false
     @Volatile private var cachedSplitTunnelMode: String = AppSettings.SPLIT_TUNNEL_ALLOWLIST
     @Volatile private var cachedSplitTunnelApps: Set<String> = emptySet()
+    @Volatile private var cachedBatterySaver: Boolean = false
+    @Volatile private var cachedCaptivePortalDetection: Boolean = true
+    @Volatile private var cachedSeamlessTunnel: Boolean = true
 
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
     private var connectJob: Job? = null
+    private var disconnectJob: Job? = null
     private var reconnectJob: Job? = null
+    @Volatile private var sessionGeneration: Long = 0L
     private var reconnectAttempts = 0
     private val MAX_RECONNECT_ATTEMPTS = 5
     private var listenersJob: Job? = null
@@ -143,6 +162,7 @@ class ProxyVpnService : VpnService() {
     private var lastProfileContent: String? = null
     private var lastUsername: String? = null
     private var lastPassword: String? = null
+    private var lastPrivateKeyPassword: String? = null
 
     inner class LocalBinder : Binder() {
         fun getService(): ProxyVpnService = this@ProxyVpnService
@@ -212,6 +232,9 @@ class ProxyVpnService : VpnService() {
             cachedServerPushedDns = list
             activeTunDnsResolver?.updateServerPushedDns(list)
             activeProxyDnsResolver?.updateServerPushedDns(list)
+            if (list.isNotEmpty()) {
+                TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "DNS", "Server pushed DNS: ${list.joinToString(", ")}")
+            }
         }
         tunnelEngine.onTunDnsQueryCallback = { query ->
             val resolver = activeTunDnsResolver
@@ -260,6 +283,26 @@ class ProxyVpnService : VpnService() {
             launch { settings.splitTunnelEnabled.collect { cachedSplitTunnelEnabled = it } }
             launch { settings.splitTunnelMode.collect { cachedSplitTunnelMode = it } }
             launch { settings.splitTunnelApps.collect { cachedSplitTunnelApps = it } }
+            launch {
+                settings.batterySaver.collect { enabled ->
+                    cachedBatterySaver = enabled
+                    if (!enabled && tunnelEngine.state.value is TunnelState.Paused) {
+                        TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "BatterySaver", "Battery Saver disabled — resuming tunnel")
+                        launch(Dispatchers.IO) { tunnelEngine.resume() }
+                    }
+                }
+            }
+            launch {
+                settings.captivePortalDetection.collect { enabled ->
+                    cachedCaptivePortalDetection = enabled
+                    if (!enabled && _captivePortalDetected.value) {
+                        _captivePortalDetected.value = false
+                        updateNotification(tunnelEngine.state.value, tunnelEngine.stats.value)
+                    }
+                }
+            }
+            launch { settings.seamlessTunnel.collect { cachedSeamlessTunnel = it } }
+            launch { settings.logLevel.collect { TunnelLogBuffer.minLevel = it } }
 
             launch {
                 tunnelEngine.stats.collect { stats ->
@@ -275,6 +318,7 @@ class ProxyVpnService : VpnService() {
                     when (state) {
                         is TunnelState.Connected -> {
                             isInternalReconnect = false
+                            isKillSwitchBlocking = false
                             reconnectAttempts = 0
                             val isProxyMode = cachedTunnelMode == AppSettings.TUNNEL_MODE_PROXY
                             if (isProxyMode) {
@@ -284,7 +328,9 @@ class ProxyVpnService : VpnService() {
                             }
                         }
                         is TunnelState.Disconnected -> {
-                            reconnectAttempts = 0
+                            if (reconnectJob?.isActive != true && !isKillSwitchBlocking) {
+                                reconnectAttempts = 0
+                            }
                             stopProxyServers()
                         }
                         is TunnelState.Error -> {
@@ -303,35 +349,89 @@ class ProxyVpnService : VpnService() {
         super.onCreate()
         settings = AppSettings(applicationContext)
         ensureServiceScope()
-        setupServiceListeners()
         setupCallbacks()
         registerNetworkCallback()
+        registerScreenReceiver()
+    }
+
+    private fun registerScreenReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        if (cachedBatterySaver && tunnelEngine.state.value is TunnelState.Connected) {
+                            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "BatterySaver", "Screen off — pausing tunnel")
+                            ensureServiceScope().launch(Dispatchers.IO) { tunnelEngine.pause("screen off") }
+                        }
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        // Always resume if paused so toggling Battery Saver off while screen is off cannot strand the tunnel
+                        if (tunnelEngine.state.value is TunnelState.Paused) {
+                            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "BatterySaver", "Screen on — resuming tunnel")
+                            ensureServiceScope().launch(Dispatchers.IO) { tunnelEngine.resume() }
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            screenReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not register screen receiver", e)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             when (intent?.action) {
                 ACTION_CONNECT -> {
+                    val connectGen = ++sessionGeneration
+                    disconnectJob?.cancel()
+                    disconnectJob = null
+                    reconnectJob?.cancel()
+                    reconnectJob = null
                     isUserInitiatedDisconnect = false
                     isKillSwitchBlocking = false
 
                     val profileIdExtra = intent.getStringExtra(EXTRA_PROFILE_ID)
                     val stagedSession = ConnectionSessionHolder.consumeSession(profileIdExtra)
 
+                    val reuseInFlightCreds = stagedSession == null &&
+                        !profileIdExtra.isNullOrBlank() &&
+                        profileIdExtra == lastProfileId
                     val profileId = stagedSession?.profileId ?: profileIdExtra
-                    val username = stagedSession?.username ?: @Suppress("DEPRECATION") intent.getStringExtra(EXTRA_USERNAME)
-                    val password = stagedSession?.password ?: @Suppress("DEPRECATION") intent.getStringExtra(EXTRA_PASSWORD)
+                    val username = stagedSession?.username
+                        ?: @Suppress("DEPRECATION") intent.getStringExtra(EXTRA_USERNAME)
+                        ?: if (reuseInFlightCreds) lastUsername else null
+                    val password = stagedSession?.password
+                        ?: @Suppress("DEPRECATION") intent.getStringExtra(EXTRA_PASSWORD)
+                        ?: if (reuseInFlightCreds) lastPassword else null
+                    val privateKeyPassword = stagedSession?.privateKeyPassword
+                        ?: if (reuseInFlightCreds) lastPrivateKeyPassword.orEmpty() else ""
+                    val challengeResponse = stagedSession?.challengeResponse ?: ""
+                    val dynamicChallengeCookie = stagedSession?.dynamicChallengeCookie ?: ""
 
                     var profileContent = stagedSession?.profileContent
                     if (profileContent.isNullOrBlank()) {
                         @Suppress("DEPRECATION")
-                        profileContent = intent.getStringExtra(EXTRA_PROFILE_CONTENT) ?: ""
+                        profileContent = intent.getStringExtra(EXTRA_PROFILE_CONTENT)
+                            ?: if (reuseInFlightCreds) lastProfileContent else ""
                     }
 
                     lastProfileId = profileId
                     lastProfileContent = profileContent
                     lastUsername = username
                     lastPassword = password
+                    lastPrivateKeyPassword = privateKeyPassword
 
                     safeStartForeground(createNotification("Connecting..."))
 
@@ -347,7 +447,20 @@ class ProxyVpnService : VpnService() {
                             lastProfileContent = profileContent
                         }
 
-                        if (!isActive || isUserInitiatedDisconnect) return@launch
+                        if (!isActive || isUserInitiatedDisconnect || sessionGeneration != connectGen) return@launch
+                        if (profileContent.isNullOrBlank()) {
+                            Log.w(TAG, "Profile content missing or unreadable; stopping foreground service")
+                            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_ERROR, "Service", "Profile content missing or unreadable")
+                            isInternalReconnect = false
+                            withContext(Dispatchers.Main) {
+                                if (sessionGeneration == connectGen) {
+                                    getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+                                    stopForeground(STOP_FOREGROUND_REMOVE)
+                                    stopSelf()
+                                }
+                            }
+                            return@launch
+                        }
                         applyDnsSettings()
 
                         val isTunMode = settings.tunnelMode.first() == AppSettings.TUNNEL_MODE_TUN
@@ -364,6 +477,7 @@ class ProxyVpnService : VpnService() {
                         val upstreamProxyUser = if (upstreamProxyEnabled) settings.upstreamProxyUsername.first() else ""
                         val upstreamProxyPass = if (upstreamProxyEnabled) settings.upstreamProxyPassword.first() else ""
                         val upstreamProxyCleartext = settings.upstreamProxyAllowCleartext.first()
+                        val seamlessTunnel = settings.seamlessTunnel.first()
 
                         cachedTunnelMode = if (isTunMode) AppSettings.TUNNEL_MODE_TUN else AppSettings.TUNNEL_MODE_PROXY
                         cachedSecurityLevel = securityLevel
@@ -379,6 +493,7 @@ class ProxyVpnService : VpnService() {
                         cachedUpstreamProxyUsername = upstreamProxyUser
                         cachedUpstreamProxyPassword = upstreamProxyPass
                         cachedUpstreamProxyAllowCleartext = upstreamProxyCleartext
+                        cachedSeamlessTunnel = seamlessTunnel
 
                         if (BuildConfig.DEBUG) {
                             Log.i(TAG, "Starting connection: isTunMode=$isTunMode secLevel=$securityLevel tls13=$enforceTls13 proto=$protoOverride timeout=$connTimeout ipv6=$ipv6Enabled bypassLanTun=$bypassLanTun")
@@ -413,7 +528,11 @@ class ProxyVpnService : VpnService() {
                                 null
                             }
                             previousTun?.cancel()
-                            withContext(Dispatchers.IO) {
+                            val keepVpnAliveDuringSwap = isTunMode && vpnInterface != null && !isUserInitiatedDisconnect
+                            if (keepVpnAliveDuringSwap) {
+                                isInternalReconnect = true
+                            }
+                            val started = withContext(Dispatchers.IO) {
                                 tunnelEngine.connect(
                                     profileContent = contentToConnect,
                                     username = username,
@@ -430,8 +549,15 @@ class ProxyVpnService : VpnService() {
                                     upstreamProxyUser = upstreamProxyUser,
                                     upstreamProxyPass = upstreamProxyPass,
                                     upstreamProxyAllowCleartext = upstreamProxyCleartext,
-                                    interceptDns = shouldInterceptTunDns
+                                    interceptDns = shouldInterceptTunDns,
+                                    privateKeyPassword = privateKeyPassword,
+                                    challengeResponse = challengeResponse,
+                                    dynamicChallengeCookie = dynamicChallengeCookie,
+                                    seamlessTunnel = seamlessTunnel
                                 )
+                            }
+                            if (keepVpnAliveDuringSwap && !started) {
+                                isInternalReconnect = false
                             }
                         }
                     }
@@ -667,9 +793,16 @@ class ProxyVpnService : VpnService() {
             cachedCustomDnsBootstrap = bootRaw
 
             if (dnsMode != AppSettings.DNS_MODE_REMOTE) {
+                initialDnsLoaded = true
                 activeProxyDnsResolver = null
-                socks5Server?.customDnsResolver = null
-                httpProxyServer?.customDnsResolver = null
+                socks5Server?.let {
+                    it.remoteDns = false
+                    it.customDnsResolver = null
+                }
+                httpProxyServer?.let {
+                    it.remoteDns = false
+                    it.customDnsResolver = null
+                }
                 tunnelEngine.setCustomDns(null, null)
                 if (cachedTunnelMode == AppSettings.TUNNEL_MODE_TUN && activeTunInterceptEnabled) {
                     scheduleTunDnsModeReconnect()
@@ -707,13 +840,19 @@ class ProxyVpnService : VpnService() {
                     activeTunDnsResolver = null
                 }
             } else {
-                // Update Proxy Mode custom resolver (UDP/TCP/DoH/DoT) live
+                // Update Proxy Mode custom resolver (UDP/TCP/DoH/DoT) and remoteDns flag live
                 val proxyRes = TunnelDnsResolver(dnsConfig, ProxyEngineTransport(tunnelEngine)).also {
                     it.updateServerPushedDns(cachedServerPushedDns)
                 }
                 activeProxyDnsResolver = proxyRes
-                socks5Server?.customDnsResolver = proxyRes
-                httpProxyServer?.customDnsResolver = proxyRes
+                socks5Server?.let {
+                    it.remoteDns = true
+                    it.customDnsResolver = proxyRes
+                }
+                httpProxyServer?.let {
+                    it.remoteDns = true
+                    it.customDnsResolver = proxyRes
+                }
 
                 if (!wasInitial && isTunConnectedOrConnecting && !activeTunInterceptEnabled) {
                     // TUN session was established without DNS shim; reconnect cleanly to attach shim
@@ -793,7 +932,9 @@ class ProxyVpnService : VpnService() {
                     upstreamProxyUser = upstreamProxyUser,
                     upstreamProxyPass = upstreamProxyPass,
                     upstreamProxyAllowCleartext = upstreamProxyCleartext,
-                    interceptDns = shouldIntercept
+                    interceptDns = shouldIntercept,
+                    privateKeyPassword = lastPrivateKeyPassword.orEmpty(),
+                    seamlessTunnel = cachedSeamlessTunnel
                 )
             }
             if (!started) {
@@ -817,20 +958,26 @@ class ProxyVpnService : VpnService() {
     private fun getActiveLocalSubnets(): List<String> = VpnNetworkUtils.getActiveLocalSubnets(this)
 
     fun disconnect() {
+        val disconnectGen = ++sessionGeneration
         isUserInitiatedDisconnect = true
         isInternalReconnect = false
         isKillSwitchBlocking = false
         connectJob?.cancel()
         connectJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectAttempts = 0
         val scope = ensureServiceScope()
-        scope.launch(Dispatchers.IO) {
+        disconnectJob?.cancel()
+        disconnectJob = scope.launch(Dispatchers.IO) {
             try {
-                reconnectAttempts = 0
-                reconnectJob?.cancel()
+                if (sessionGeneration != disconnectGen) return@launch
                 lastProfileId = null
                 lastProfileContent = null
                 lastUsername = null
                 lastPassword = null
+                lastPrivateKeyPassword = null
+                _captivePortalDetected.value = false
                 ConnectionSessionHolder.clear()
                 proxyStartJob?.cancel()
                 proxyStartJob = null
@@ -840,21 +987,25 @@ class ProxyVpnService : VpnService() {
                 activeTunInterceptEnabled = false
                 cachedServerPushedDns = emptyList()
                 tunnelEngine.disconnect()
-                try {
-                    vpnInterface?.close()
-                    vpnInterface = null
-                } catch (_: Exception) {}
+                if (sessionGeneration == disconnectGen) {
+                    try {
+                        vpnInterface?.close()
+                        vpnInterface = null
+                    } catch (_: Exception) {}
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error in service disconnect()", e)
             } finally {
                 withContext(Dispatchers.Main) {
-                    try {
-                        val nm = getSystemService(NotificationManager::class.java)
-                        nm?.cancel(NOTIFICATION_ID)
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error stopping foreground service", e)
+                    if (sessionGeneration == disconnectGen) {
+                        try {
+                            val nm = getSystemService(NotificationManager::class.java)
+                            nm?.cancel(NOTIFICATION_ID)
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Error stopping foreground service", e)
+                        }
                     }
                 }
             }
@@ -980,11 +1131,16 @@ class ProxyVpnService : VpnService() {
             Log.w(TAG, "Unrecoverable tunnel error: ${error.message}")
             return
         }
-        serviceScope.launch {
+        if (isUserInitiatedDisconnect) return
+        val errorGen = sessionGeneration
+        reconnectJob?.cancel()
+        reconnectJob = serviceScope.launch {
             val autoReconnect = settings.autoReconnect.first()
+            if (!isActive || isUserInitiatedDisconnect || sessionGeneration != errorGen) return@launch
             val targetContent = lastProfileContent ?: lastProfileId?.let {
                 withContext(Dispatchers.IO) { profileManager.getProfileContent(it) }
             }
+            if (!isActive || isUserInitiatedDisconnect || sessionGeneration != errorGen) return@launch
             if (autoReconnect && targetContent != null) {
                 if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
                     Log.w(TAG, "Max reconnect attempts ($MAX_RECONNECT_ATTEMPTS) reached. Aborting auto-reconnect.")
@@ -997,60 +1153,61 @@ class ProxyVpnService : VpnService() {
                 val backoffFactor = 1L shl (reconnectAttempts - 1).coerceAtMost(6) // 1, 2, 4, 8, 16...
                 val delayMs = (delaySeconds * 1000L * backoffFactor).coerceAtMost(60_000L)
                 Log.i(TAG, "Scheduling auto-reconnect attempt $reconnectAttempts in ${delayMs / 1000}s...")
-                reconnectJob?.cancel()
-                reconnectJob = serviceScope.launch {
-                    delay(delayMs)
-                    Log.i(TAG, "Executing auto-reconnect attempt $reconnectAttempts...")
-                    applyDnsSettings()
-                    val isTun = settings.tunnelMode.first() == AppSettings.TUNNEL_MODE_TUN
-                    val securityLevel = settings.securityLevel.first()
-                    val enforceTls13 = settings.enforceTls13.first()
-                    val protoOverride = settings.vpnProtocolOverride.first()
-                    val connTimeout = settings.connectionTimeout.first()
-                    val ipv6Enabled = settings.ipv6Enabled.first()
-                    val bypassLanTun = settings.bypassLanTun.first()
-                    val upstreamProxyEnabled = settings.upstreamProxyEnabled.first()
-                    val upstreamProxyHost = if (upstreamProxyEnabled) settings.upstreamProxyHost.first() else ""
-                    val upstreamProxyPort = if (upstreamProxyEnabled) settings.upstreamProxyPort.first() else 0
-                    val upstreamProxyUser = if (upstreamProxyEnabled) settings.upstreamProxyUsername.first() else ""
-                    val upstreamProxyPass = if (upstreamProxyEnabled) settings.upstreamProxyPassword.first() else ""
-                    val upstreamProxyCleartext = settings.upstreamProxyAllowCleartext.first()
+                delay(delayMs)
+                if (!isActive || isUserInitiatedDisconnect || sessionGeneration != errorGen) return@launch
+                Log.i(TAG, "Executing auto-reconnect attempt $reconnectAttempts...")
+                applyDnsSettings()
+                val isTun = settings.tunnelMode.first() == AppSettings.TUNNEL_MODE_TUN
+                val securityLevel = settings.securityLevel.first()
+                val enforceTls13 = settings.enforceTls13.first()
+                val protoOverride = settings.vpnProtocolOverride.first()
+                val connTimeout = settings.connectionTimeout.first()
+                val ipv6Enabled = settings.ipv6Enabled.first()
+                val bypassLanTun = settings.bypassLanTun.first()
+                val upstreamProxyEnabled = settings.upstreamProxyEnabled.first()
+                val upstreamProxyHost = if (upstreamProxyEnabled) settings.upstreamProxyHost.first() else ""
+                val upstreamProxyPort = if (upstreamProxyEnabled) settings.upstreamProxyPort.first() else 0
+                val upstreamProxyUser = if (upstreamProxyEnabled) settings.upstreamProxyUsername.first() else ""
+                val upstreamProxyPass = if (upstreamProxyEnabled) settings.upstreamProxyPassword.first() else ""
+                val upstreamProxyCleartext = settings.upstreamProxyAllowCleartext.first()
 
-                    val activeDnsCfg = if (settings.dnsMode.first() == AppSettings.DNS_MODE_REMOTE) {
-                        buildActiveCustomDnsConfig()
-                    } else {
-                        null
-                    }
-                    val shouldInterceptTunDns = isTun && activeDnsCfg != null
-                    val previousTun = activeTunDnsResolver
-                    activeTunInterceptEnabled = shouldInterceptTunDns
-                    cachedServerPushedDns = emptyList()
-                    activeTunDnsResolver = if (shouldInterceptTunDns) {
-                        TunnelDnsResolver(activeDnsCfg!!, DirectInTunnelTransport())
-                    } else {
-                        null
-                    }
-                    previousTun?.cancel()
-                    withContext(Dispatchers.IO) {
-                        tunnelEngine.connect(
-                            profileContent = targetContent,
-                            username = lastUsername,
-                            password = lastPassword,
-                            isTunMode = isTun,
-                            securityLevel = securityLevel,
-                            enforceTls13 = enforceTls13,
-                            protoOverride = protoOverride,
-                            connTimeout = connTimeout,
-                            ipv6Enabled = ipv6Enabled,
-                            bypassLanTun = bypassLanTun,
-                            upstreamProxyHost = upstreamProxyHost,
-                            upstreamProxyPort = upstreamProxyPort,
-                            upstreamProxyUser = upstreamProxyUser,
-                            upstreamProxyPass = upstreamProxyPass,
-                            upstreamProxyAllowCleartext = upstreamProxyCleartext,
-                            interceptDns = shouldInterceptTunDns
-                        )
-                    }
+                val activeDnsCfg = if (settings.dnsMode.first() == AppSettings.DNS_MODE_REMOTE) {
+                    buildActiveCustomDnsConfig()
+                } else {
+                    null
+                }
+                val shouldInterceptTunDns = isTun && activeDnsCfg != null
+                val previousTun = activeTunDnsResolver
+                activeTunInterceptEnabled = shouldInterceptTunDns
+                cachedServerPushedDns = emptyList()
+                activeTunDnsResolver = if (shouldInterceptTunDns) {
+                    TunnelDnsResolver(activeDnsCfg!!, DirectInTunnelTransport())
+                } else {
+                    null
+                }
+                previousTun?.cancel()
+                if (!isActive || isUserInitiatedDisconnect || sessionGeneration != errorGen) return@launch
+                withContext(Dispatchers.IO) {
+                    tunnelEngine.connect(
+                        profileContent = targetContent,
+                        username = lastUsername,
+                        password = lastPassword,
+                        isTunMode = isTun,
+                        securityLevel = securityLevel,
+                        enforceTls13 = enforceTls13,
+                        protoOverride = protoOverride,
+                        connTimeout = connTimeout,
+                        ipv6Enabled = ipv6Enabled,
+                        bypassLanTun = bypassLanTun,
+                        upstreamProxyHost = upstreamProxyHost,
+                        upstreamProxyPort = upstreamProxyPort,
+                        upstreamProxyUser = upstreamProxyUser,
+                        upstreamProxyPass = upstreamProxyPass,
+                        upstreamProxyAllowCleartext = upstreamProxyCleartext,
+                        interceptDns = shouldInterceptTunDns,
+                        privateKeyPassword = lastPrivateKeyPassword.orEmpty(),
+                        seamlessTunnel = cachedSeamlessTunnel
+                    )
                 }
             }
         }
@@ -1070,6 +1227,10 @@ class ProxyVpnService : VpnService() {
 
             override fun onLost(network: Network) {
                 if (BuildConfig.DEBUG) Log.d(TAG, "Default network lost: $network")
+                if (_captivePortalDetected.value) {
+                    _captivePortalDetected.value = false
+                    updateNotification(tunnelEngine.state.value, tunnelEngine.stats.value)
+                }
                 try {
                     setUnderlyingNetworks(null)
                 } catch (e: Exception) {
@@ -1079,7 +1240,32 @@ class ProxyVpnService : VpnService() {
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 try {
-                    setUnderlyingNetworks(arrayOf(network))
+                    if (!networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        setUnderlyingNetworks(arrayOf(network))
+                        val isCaptive = cachedCaptivePortalDetection &&
+                            networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+                        val prev = _captivePortalDetected.value
+                        _captivePortalDetected.value = isCaptive
+                        if (isCaptive && !prev) {
+                            TunnelLogBuffer.log(
+                                TunnelLogBuffer.LEVEL_WARN,
+                                "Network",
+                                "Captive portal detected on underlying Wi-Fi/network — sign in required"
+                            )
+                            val nm = getSystemService(NotificationManager::class.java)
+                            nm?.notify(
+                                NOTIFICATION_ID,
+                                createNotification("Captive Portal Detected", "Sign in to Wi-Fi or tap Disconnect")
+                            )
+                        } else if (!isCaptive && prev) {
+                            TunnelLogBuffer.log(
+                                TunnelLogBuffer.LEVEL_INFO,
+                                "Network",
+                                "Captive portal cleared on underlying network"
+                            )
+                            updateNotification(tunnelEngine.state.value, tunnelEngine.stats.value)
+                        }
+                    }
                 } catch (_: Exception) {}
             }
         }
@@ -1135,10 +1321,11 @@ class ProxyVpnService : VpnService() {
 
             // Manage interface teardown and notification on Disconnected or Error states
             if (state is TunnelState.Disconnected) {
-                if (isInternalReconnect && !isUserInitiatedDisconnect) {
-                    // Keep vpnInterface and foreground service alive while re-establishing tun0 for DNS mode switch
+                if (isInternalReconnect && !isUserInitiatedDisconnect && tunnelEngine.authChallenge.value == null) {
+                    // Keep vpnInterface and foreground service alive while re-establishing tun0 for DNS/profile swap
                     return
                 }
+                isInternalReconnect = false
                 if (isKillSwitchBlocking && !isUserInitiatedDisconnect) {
                     // OpenVPN 3 core emits Disconnected after Error; keep kill-switch block intact (Claude N5)
                     val errorNotification = createNotification(
@@ -1177,11 +1364,16 @@ class ProxyVpnService : VpnService() {
 
             val (status, subText) = when (state) {
                 is TunnelState.Connecting -> Pair("Connecting to OpenVPN...", null)
+                is TunnelState.Paused -> Pair("Paused (Battery Saver)", "Wake screen to resume or tap Disconnect.")
                 is TunnelState.Connected -> {
-                    val modeLabel = if (cachedTunnelMode == AppSettings.TUNNEL_MODE_PROXY) "Proxy Mode" else "System-Wide VPN"
-                    val speedStr = "↓ ${formatSpeed(stats.bytesInPerSec)}  ↑ ${formatSpeed(stats.bytesOutPerSec)}"
-                    val totalStr = "$modeLabel · ↓ ${formatBytes(stats.bytesIn)}  ↑ ${formatBytes(stats.bytesOut)}"
-                    Pair(speedStr, totalStr)
+                    if (_captivePortalDetected.value) {
+                        Pair("Captive Portal Detected", "Sign in to Wi-Fi or tap Disconnect")
+                    } else {
+                        val modeLabel = if (cachedTunnelMode == AppSettings.TUNNEL_MODE_PROXY) "Proxy Mode" else "System-Wide VPN"
+                        val speedStr = "↓ ${formatSpeed(stats.bytesInPerSec)}  ↑ ${formatSpeed(stats.bytesOutPerSec)}"
+                        val totalStr = "$modeLabel · ↓ ${formatBytes(stats.bytesIn)}  ↑ ${formatBytes(stats.bytesOut)}"
+                        Pair(speedStr, totalStr)
+                    }
                 }
                 is TunnelState.Reconnecting -> Pair("Reconnecting (attempt ${state.attempt})...", null)
                 else -> return
@@ -1193,6 +1385,10 @@ class ProxyVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        screenReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: Exception) {}
+            screenReceiver = null
+        }
         connectivityCallback?.let {
             try {
                 getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it)
@@ -1226,6 +1422,8 @@ class ProxyVpnService : VpnService() {
         lastProfileContent = null
         lastUsername = null
         lastPassword = null
+        lastPrivateKeyPassword = null
+        _captivePortalDetected.value = false
         ConnectionSessionHolder.clear()
         tunnelEngine.destroy()
         try {

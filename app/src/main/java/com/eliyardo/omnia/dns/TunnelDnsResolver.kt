@@ -3,6 +3,7 @@ package com.eliyardo.omnia.dns
 import android.util.Log
 import com.eliyardo.omnia.BuildConfig
 import com.eliyardo.omnia.tunnel.TunnelEngine
+import com.eliyardo.omnia.tunnel.TunnelLogBuffer
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.InetAddress
@@ -91,7 +92,9 @@ class DirectInTunnelTransport : TunnelDnsTransport {
             respBuf.copyOf(respPkt.length)
         } catch (e: Exception) {
             if (!cancelled.get()) {
-                Log.w("DirectDnsTransport", "UDP DNS failed: ${e.javaClass.simpleName}: ${e.message}")
+                val msg = "UDP DNS failed: ${e.javaClass.simpleName}: ${e.message}"
+                Log.w("DirectDnsTransport", msg)
+                TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
             }
             null
         } finally {
@@ -121,7 +124,9 @@ class DirectInTunnelTransport : TunnelDnsTransport {
             readTcpDnsMessage(socket.getInputStream())
         } catch (e: Exception) {
             if (!cancelled.get()) {
-                Log.w("DirectDnsTransport", "TCP DNS failed: ${e.javaClass.simpleName}: ${e.message}")
+                val msg = "TCP DNS failed: ${e.javaClass.simpleName}: ${e.message}"
+                Log.w("DirectDnsTransport", msg)
+                TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
             }
             null
         } finally {
@@ -164,10 +169,12 @@ class DirectInTunnelTransport : TunnelDnsTransport {
             }
         } catch (e: Exception) {
             if (!cancelled.get()) {
+                val msg = "TLS DNS error: ${e.javaClass.simpleName}: ${e.message}"
+                TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
                 if (BuildConfig.DEBUG) {
                     Log.w("DirectDnsTransport", "TLS DNS error to $connectIp:$port ($sniHost): ${e.javaClass.simpleName}: ${e.message}")
                 } else {
-                    Log.w("DirectDnsTransport", "TLS DNS error: ${e.javaClass.simpleName}: ${e.message}")
+                    Log.w("DirectDnsTransport", msg)
                 }
             }
             null
@@ -215,7 +222,9 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
             if (sent < 0) return null
             future.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
-            Log.w("ProxyDnsTransport", "UDP DNS failed: ${e.javaClass.simpleName}: ${e.message}")
+            val msg = "Proxy UDP DNS failed: ${e.javaClass.simpleName}: ${e.message}"
+            Log.w("ProxyDnsTransport", msg)
+            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
             null
         } finally {
             engine.closeUdpConnection(connId)
@@ -268,7 +277,9 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
             if (engine.sendData(connId, framed, 0, framed.size) < 0) return null
             responseFuture.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
-            Log.w("ProxyDnsTransport", "TCP DNS failed: ${e.javaClass.simpleName}: ${e.message}")
+            val msg = "Proxy TCP DNS failed: ${e.javaClass.simpleName}: ${e.message}"
+            Log.w("ProxyDnsTransport", msg)
+            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
             null
         } finally {
             engine.closeConnection(connId)
@@ -392,10 +403,12 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
                 }
             }
         } catch (e: Exception) {
+            val msg = "Proxy TLS DNS error: ${e.javaClass.simpleName}: ${e.message}"
+            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
             if (BuildConfig.DEBUG) {
                 Log.w("ProxyDnsTransport", "TLS DNS error to $connectIp:$port ($sniHost): ${e.javaClass.simpleName}: ${e.message}")
             } else {
-                Log.w("ProxyDnsTransport", "TLS DNS error: ${e.javaClass.simpleName}: ${e.message}")
+                Log.w("ProxyDnsTransport", msg)
             }
             null
         } finally {
@@ -545,34 +558,46 @@ class TunnelDnsResolver(
         if (queryWire.size < 12) return null
         val clientTxId = ((queryWire[0].toInt() and 0xFF) shl 8) or (queryWire[1].toInt() and 0xFF)
 
-        val primaryResp = queryEndpoint(config.primary, queryWire)
+        val primaryResp = queryEndpoint(config.primary, queryWire, clientTxId)
         if (primaryResp != null) {
             return DnsWireCodec.rewriteTransactionId(primaryResp, clientTxId)
         }
 
         val secondary = config.secondary ?: return null
-        val secondaryResp = queryEndpoint(secondary, queryWire)
+        val secondaryResp = queryEndpoint(secondary, queryWire, clientTxId)
         return secondaryResp?.let { DnsWireCodec.rewriteTransactionId(it, clientTxId) }
     }
 
-    private fun queryEndpoint(endpoint: DnsEndpoint, queryWire: ByteArray): ByteArray? {
+    private fun queryEndpoint(endpoint: DnsEndpoint, queryWire: ByteArray, expectedTxId: Int): ByteArray? {
         return when (endpoint.protocol) {
-            DnsProtocol.UDP -> queryPlainUdpWithTcpFallback(endpoint.host, endpoint.port, queryWire)
-            DnsProtocol.TCP -> transport.exchangeTcp(endpoint.host, endpoint.port, queryWire, timeoutMs)
+            DnsProtocol.UDP -> queryPlainUdpWithTcpFallback(endpoint.host, endpoint.port, queryWire, expectedTxId)
+            DnsProtocol.TCP -> {
+                val resp = transport.exchangeTcp(endpoint.host, endpoint.port, queryWire, timeoutMs) ?: return null
+                if (DnsWireCodec.parseResponse(resp, expectedTxId = expectedTxId) == null) null else resp
+            }
             DnsProtocol.DOT -> queryDot(endpoint, queryWire)
             DnsProtocol.DOH -> queryDoh(endpoint, queryWire)
         }
     }
 
-    private fun queryPlainUdpWithTcpFallback(host: String, port: Int, queryWire: ByteArray): ByteArray? {
+    private fun queryPlainUdpWithTcpFallback(
+        host: String,
+        port: Int,
+        queryWire: ByteArray,
+        expectedTxId: Int? = null
+    ): ByteArray? {
         val udpResp = transport.exchangeUdp(host, port, queryWire, timeoutMs)
         if (udpResp != null) {
-            val parsed = DnsWireCodec.parseResponse(udpResp, expectedTxId = null)
-            if (parsed != null && !parsed.truncated) {
+            val parsed = DnsWireCodec.parseResponse(udpResp, expectedTxId = expectedTxId)
+            if (parsed == null) {
+                return null
+            }
+            if (!parsed.truncated) {
                 return udpResp
             }
-            if (parsed?.truncated == true) {
-                return transport.exchangeTcp(host, port, queryWire, timeoutMs) ?: udpResp
+            val tcpResp = transport.exchangeTcp(host, port, queryWire, timeoutMs)
+            if (tcpResp != null && DnsWireCodec.parseResponse(tcpResp, expectedTxId = expectedTxId) != null) {
+                return tcpResp
             }
             return udpResp
         }
@@ -651,7 +676,9 @@ class TunnelDnsResolver(
         }
 
         if (bootstrapTargets.isEmpty()) {
-            Log.w(TAG, "No bootstrap DNS available yet to resolve custom DoH/DoT resolver")
+            val msg = "No bootstrap DNS available yet to resolve custom DoH/DoT resolver"
+            Log.w(TAG, msg)
+            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
             return null
         }
 
@@ -699,7 +726,9 @@ class TunnelDnsResolver(
         val statusLine = lines.firstOrNull() ?: return null
         val parts = statusLine.split(' ')
         if (parts.size < 2 || parts[1] != "200") {
-            Log.w(TAG, "DoH HTTP response rejected with status=${parts.getOrNull(1)}")
+            val msg = "DoH HTTP response rejected with status=${parts.getOrNull(1)}"
+            Log.w(TAG, msg)
+            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
             return null
         }
 
@@ -737,7 +766,7 @@ class TunnelDnsResolver(
             val sizeStr = (if (semi >= 0) line.substring(0, semi) else line).trim()
             val chunkSize = sizeStr.toIntOrNull(16) ?: return null
             if (chunkSize == 0) break
-            if (out.size() + chunkSize > MAX_DNS_BODY_BYTES) return null
+            if (chunkSize < 0 || chunkSize > MAX_DNS_BODY_BYTES - out.size()) return null
             val chunk = ByteArray(chunkSize)
             if (!readFully(input, chunk, chunkSize)) return null
             out.write(chunk)

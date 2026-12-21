@@ -227,6 +227,7 @@ fun HeroPowerButton(
     onDisconnect: () -> Unit
 ) {
     val isConnected = tunnelState is TunnelState.Connected
+    val isPaused = tunnelState is TunnelState.Paused
     val isConnecting = tunnelState is TunnelState.Connecting || tunnelState is TunnelState.Reconnecting
     val isError = tunnelState is TunnelState.Error
 
@@ -257,6 +258,7 @@ fun HeroPowerButton(
     val targetBorderColor = when {
         isDisconnecting -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.85f)
         isConnected -> StatusConnectedGreen
+        isPaused -> MaterialTheme.colorScheme.tertiary
         isError -> MaterialTheme.colorScheme.error
         isConnecting -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)
@@ -454,7 +456,7 @@ fun HeroPowerButton(
                         interactionSource = interactionSource,
                         indication = null
                     ) {
-                        if (isConnected || isConnecting) {
+                        if (isConnected || isConnecting || isPaused) {
                             if (!confirmOnDisconnect || !isConnected) {
                                 isDisconnectingUser = true
                             }
@@ -542,6 +544,7 @@ fun HeroPowerButton(
                         isDisconnecting -> "DISCONNECTING"
                         isConnecting -> "CONNECTING"
                         isConnected -> "CONNECTED"
+                        isPaused -> "PAUSED"
                         isError -> "RETRY"
                         else -> "CONNECT"
                     },
@@ -563,6 +566,16 @@ fun HeroPowerButton(
                                 fontWeight = FontWeight.ExtraBold,
                                 letterSpacing = 1.3.sp,
                                 color = borderColor,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                        "PAUSED" -> {
+                            Text(
+                                text = "PAUSED",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.5.sp,
+                                color = MaterialTheme.colorScheme.tertiary,
                                 textAlign = TextAlign.Center
                             )
                         }
@@ -619,6 +632,7 @@ fun HeroPowerButton(
             text = when {
                 isDisconnecting -> "Disconnecting..."
                 isConnected -> if (isProxyMode) "Proxy listening" else "System-Wide VPN"
+                isPaused -> "Paused (Battery Saver)"
                 isConnecting -> if (tunnelState is TunnelState.Reconnecting) "Reconnecting..." else "Connecting..."
                 isError -> "Connection failed"
                 !hasProfile -> "Import an .ovpn profile to connect"
@@ -649,6 +663,7 @@ fun BottomStatusCard(
     val tunnelMode by viewModel.settings.tunnelMode.collectAsState(initial = AppSettings.TUNNEL_MODE_TUN)
     val splitEnabled by viewModel.settings.splitTunnelEnabled.collectAsState(initial = false)
     val selectedApps by viewModel.settings.splitTunnelApps.collectAsState(initial = emptySet())
+    val connectionInfo by viewModel.connectionInfo.collectAsState()
 
     // Fixed height container permanently locks the vertical layout against any jumps
     Box(
@@ -657,9 +672,10 @@ fun BottomStatusCard(
             .height(116.dp),
         contentAlignment = Alignment.Center
     ) {
-        val targetCardState = when {
-            tunnelState is TunnelState.Connected -> 1
-            tunnelState is TunnelState.Error -> 2
+        val targetCardState = when (tunnelState) {
+            is TunnelState.Connected -> 1
+            is TunnelState.Error -> 2
+            is TunnelState.Paused -> 3
             else -> 0
         }
 
@@ -675,10 +691,10 @@ fun BottomStatusCard(
                 1 -> {
                     var elapsedTime by remember { mutableLongStateOf(0L) }
 
-                    LaunchedEffect(tunnelState) {
-                        val startTime = System.currentTimeMillis()
+                    val connectedSince = (tunnelState as? TunnelState.Connected)?.connectedSince ?: System.currentTimeMillis()
+                    LaunchedEffect(connectedSince) {
                         while (true) {
-                            elapsedTime = System.currentTimeMillis() - startTime
+                            elapsedTime = (System.currentTimeMillis() - connectedSince).coerceAtLeast(0L)
                             delay(1000)
                         }
                     }
@@ -713,21 +729,37 @@ fun BottomStatusCard(
                                     .background(StatusConnectedGreen)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
+                            val sessionLabel = connectionInfo?.let { ci ->
+                                if (ci.vpnIp4.isNotBlank()) "Live · ${ci.vpnIp4}" else "Live Session"
+                            } ?: "Live Session"
                             Text(
-                                text = "Live Session",
+                                text = sessionLabel,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
 
-                        Text(
-                            text = formatDuration(elapsedTime),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            color = StatusConnectedGreen
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = formatDuration(elapsedTime),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = StatusConnectedGreen
+                            )
+                            IconButton(
+                                onClick = onRetry,
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Reconnect",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
 
                     Row(
@@ -867,6 +899,48 @@ fun BottomStatusCard(
                                 ) {
                                     Text("Retry Connection", color = MaterialTheme.colorScheme.error)
                                 }
+                            }
+                        }
+                    }
+                }
+                3 -> {
+                    // Paused (Battery Saver) status card
+                    Card(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .border(
+                                width = 1.dp,
+                                color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(16.dp)
+                            ),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.PauseCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Tunnel Paused (Battery Saver)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Wake screen to resume, or tap the power button to disconnect.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }

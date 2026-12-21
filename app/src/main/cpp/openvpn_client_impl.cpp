@@ -178,8 +178,12 @@ int OpenVpnClientImpl::tun_builder_establish() {
     }
 }
 
+void OpenVpnClientImpl::tun_builder_establish_lite() {
+    LOGI("tun_builder_establish_lite: reusing persisted TUN interface");
+}
+
 bool OpenVpnClientImpl::tun_builder_persist() {
-    return false;
+    return m_tunFd < 0 && m_engine && m_engine->isSeamlessTunnelEnabled();
 }
 
 bool OpenVpnClientImpl::pause_on_connection_timeout() {
@@ -205,7 +209,20 @@ void OpenVpnClientImpl::event(const openvpn::ClientAPI::Event& ev) {
     if (!m_engine) return;
 
     if (ev.name == "CONNECTED") {
+        m_engine->requestConnectionInfoFetch();
         m_engine->callbacks.stateChanged(2, "Connected");
+    } else if (ev.name == "PAUSE") {
+        m_engine->callbacks.stateChanged(5, ev.info.empty() ? "Paused" : ev.info);
+    } else if (ev.name == "RESUME") {
+        m_engine->callbacks.stateChanged(1, "Resuming connection...");
+    } else if (ev.name == "DYNAMIC_CHALLENGE") {
+        openvpn::ClientAPI::DynamicChallenge dc;
+        if (openvpn::ClientAPI::OpenVPNClientHelper::parse_dynamic_challenge(ev.info, dc)) {
+            m_engine->callbacks.authRequired("dynamic_challenge", dc.challenge, dc.echo, ev.info);
+            m_engine->callbacks.stateChanged(0, "Verification code required");
+        } else {
+            m_engine->callbacks.stateChanged(4, "FATAL: AUTH_FAILED: Could not parse dynamic challenge");
+        }
     } else if (ev.name == "RECONNECTING" || ev.name == "CLIENT_RESTART") {
         // Non-fatal reconnecting events: mapped to state 3 (Reconnecting)
         m_engine->callbacks.stateChanged(3, "Reconnecting: " + ev.info);

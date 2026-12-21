@@ -127,12 +127,19 @@ class TunnelDnsResolverTest {
 
     @Test
     fun forwardRawQuery_rewritesTransactionIdBackToClient() {
+        // RFC 8484 DoH servers commonly return txId=0x0000; Omnia rewrites it back to the client's txId
         val transport = FakeTransport(
-            udpHandler = { _, _, q -> buildAResponse(DnsWireCodec.rewriteTransactionId(q, 0x1111), "93.184.216.34") }
+            tlsHandler = { _, _, _, _, _ ->
+                val rawQ = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0x0000)
+                val dnsBody = buildAResponse(rawQ, "93.184.216.34")
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: ${dnsBody.size}\r\n\r\n"
+                    .toByteArray(Charsets.US_ASCII)
+                hdr + dnsBody
+            }
         )
         val cfg = DnsConfig(
-            protocol = DnsProtocol.UDP,
-            primary = DnsEndpoint.parse("1.1.1.1", DnsProtocol.UDP)!!
+            protocol = DnsProtocol.DOH,
+            primary = DnsEndpoint.parse("https://1.1.1.1/dns-query", DnsProtocol.DOH)!!
         )
         val resolver = TunnelDnsResolver(cfg, transport)
         val clientQuery = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0xCAFE)
@@ -255,6 +262,27 @@ class TunnelDnsResolverTest {
             }
         )
         assertNull(TunnelDnsResolver(cfg, errTransport).forwardRawQuery(query))
+
+        // 4. Overflowing chunk size (7FFFFFFF after 1+ byte) must be rejected without OOM
+        val overflowPayload = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nX\r\n7fffffff\r\n"
+            .toByteArray(Charsets.US_ASCII)
+        val overflowTransport = FakeTransport(tlsHandler = { _, _, _, _, _ -> overflowPayload })
+        assertNull(TunnelDnsResolver(cfg, overflowTransport).forwardRawQuery(query))
+    }
+
+    @Test
+    fun forwardRawQuery_rejectsMismatchedUdpTransactionId() {
+        val query = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0x1234)
+        val spoofed = buildAResponse(query, "198.51.100.99").also {
+            it[0] = 0x99.toByte()
+            it[1] = 0x88.toByte()
+        }
+        val transport = FakeTransport(udpHandler = { _, _, _ -> spoofed })
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.UDP,
+            primary = DnsEndpoint.parse("1.1.1.1", DnsProtocol.UDP)!!
+        )
+        assertNull(TunnelDnsResolver(cfg, transport).forwardRawQuery(query))
     }
 
     @Test

@@ -38,7 +38,11 @@ Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeConnect(
         jstring upstreamProxyHost, jint upstreamProxyPort,
         jstring upstreamProxyUser, jstring upstreamProxyPass,
         jboolean upstreamProxyAllowCleartext,
-        jboolean interceptDns) {
+        jboolean interceptDns,
+        jstring privateKeyPassword,
+        jstring challengeResponse,
+        jstring dynamicChallengeCookie,
+        jboolean seamlessTunnel) {
     auto* engine = reinterpret_cast<TunnelEngine*>(handle);
     if (!engine) return -1;
 
@@ -50,6 +54,9 @@ Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeConnect(
     std::string upHost = jstringToString(env, upstreamProxyHost);
     std::string upUser = jstringToString(env, upstreamProxyUser);
     std::string upPass = jstringToString(env, upstreamProxyPass);
+    std::string keyPass = jstringToString(env, privateKeyPassword);
+    std::string chalResp = jstringToString(env, challengeResponse);
+    std::string dynCookie = jstringToString(env, dynamicChallengeCookie);
 
     return engine->connect(prof, user, pass,
                            isTunMode == JNI_TRUE,
@@ -64,7 +71,29 @@ Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeConnect(
                            upUser,
                            upPass,
                            upstreamProxyAllowCleartext == JNI_TRUE,
-                           interceptDns == JNI_TRUE);
+                           interceptDns == JNI_TRUE,
+                           keyPass,
+                           chalResp,
+                           dynCookie,
+                           seamlessTunnel == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativePause(
+        JNIEnv* env, jobject /*thiz*/, jlong handle, jstring reason) {
+    auto* engine = reinterpret_cast<TunnelEngine*>(handle);
+    if (engine) {
+        engine->pause(jstringToString(env, reason));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeResume(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    auto* engine = reinterpret_cast<TunnelEngine*>(handle);
+    if (engine) {
+        engine->resume();
+    }
 }
 
 JNIEXPORT void JNICALL

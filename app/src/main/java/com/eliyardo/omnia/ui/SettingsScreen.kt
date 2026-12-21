@@ -54,7 +54,8 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(
     viewModel: MainViewModel,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenLogs: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     var showSplitTunnelScreen by remember { mutableStateOf(false) }
@@ -99,7 +100,11 @@ fun SettingsScreen(
     val connectionTimeout by viewModel.settings.connectionTimeout.collectAsState(initial = AppSettings.TIMEOUT_1M)
     val securityLevel by viewModel.settings.securityLevel.collectAsState(initial = AppSettings.SECURITY_LEVEL_PREFERRED)
     val enforceTls13 by viewModel.settings.enforceTls13.collectAsState(initial = false)
-    val confirmOnDisconnect by viewModel.settings.confirmOnDisconnect.collectAsState(initial = false)
+    val confirmationMode by viewModel.settings.confirmationMode.collectAsState(initial = AppSettings.CONFIRM_NONE)
+    val seamlessTunnel by viewModel.settings.seamlessTunnel.collectAsState(initial = true)
+    val batterySaver by viewModel.settings.batterySaver.collectAsState(initial = false)
+    val captivePortalDetection by viewModel.settings.captivePortalDetection.collectAsState(initial = true)
+    val shortcutMinimize by viewModel.settings.shortcutMinimize.collectAsState(initial = true)
     val bypassLanTun by viewModel.settings.bypassLanTun.collectAsState(initial = true)
 
     val upstreamProxyEnabled by viewModel.settings.upstreamProxyEnabled.collectAsState(initial = false)
@@ -574,7 +579,11 @@ fun SettingsScreen(
                 autoReconnect = autoReconnect,
                 reconnectDelayText = reconnectDelayText,
                 blockTrafficOnDrop = blockTrafficOnDrop,
-                confirmOnDisconnect = confirmOnDisconnect,
+                seamlessTunnel = seamlessTunnel,
+                batterySaver = batterySaver,
+                captivePortalDetection = captivePortalDetection,
+                shortcutMinimize = shortcutMinimize,
+                confirmationMode = confirmationMode,
                 onProtocolOverrideChange = { proto -> scope.launch { viewModel.settings.setVpnProtocolOverride(proto) } },
                 onConnectionTimeoutChange = { sec -> scope.launch { viewModel.settings.setConnectionTimeout(sec) } },
                 onSecurityLevelChange = { level -> scope.launch { viewModel.settings.setSecurityLevel(level) } },
@@ -589,8 +598,85 @@ fun SettingsScreen(
                     }
                 },
                 onBlockTrafficOnDropChange = { enabled -> scope.launch { viewModel.settings.setBlockTrafficOnDrop(enabled) } },
-                onConfirmOnDisconnectChange = { enabled -> scope.launch { viewModel.settings.setConfirmOnDisconnect(enabled) } }
+                onSeamlessTunnelChange = { enabled -> scope.launch { viewModel.settings.setSeamlessTunnel(enabled) } },
+                onBatterySaverChange = { enabled -> scope.launch { viewModel.settings.setBatterySaver(enabled) } },
+                onCaptivePortalDetectionChange = { enabled -> scope.launch { viewModel.settings.setCaptivePortalDetection(enabled) } },
+                onShortcutMinimizeChange = { enabled -> scope.launch { viewModel.settings.setShortcutMinimize(enabled) } },
+                onConfirmationModeChange = { mode -> scope.launch { viewModel.settings.setConfirmationMode(mode) } }
             )
+
+            // Quick shortcuts to Connection Logs and System Always-on VPN Settings
+            SettingsSectionCard(
+                icon = Icons.Default.AdminPanelSettings,
+                title = "System & Diagnostics",
+                subtitle = "Always-on VPN settings and live connection logs"
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onOpenLogs() }
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Connection Logs",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "View, filter, copy, and export live tunnel & DNS logs",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            try {
+                                context.startActivity(
+                                    android.content.Intent(android.provider.Settings.ACTION_VPN_SETTINGS)
+                                )
+                            } catch (_: Exception) {}
+                        }
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "System Always-on VPN",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Open Android VPN settings to enable boot auto-connect & lockdown",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
 
             // ================= SECTION 7: ABOUT =================
             Card(

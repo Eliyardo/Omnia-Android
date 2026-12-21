@@ -27,6 +27,16 @@ class TunnelEngine {
     private val handleLock = java.util.concurrent.locks.ReentrantReadWriteLock()
     private val _state = MutableStateFlow<TunnelState>(TunnelState.Disconnected)
     val state: StateFlow<TunnelState> = _state.asStateFlow()
+
+    private val _connectionInfo = MutableStateFlow<TunnelConnectionInfo?>(null)
+    val connectionInfo: StateFlow<TunnelConnectionInfo?> = _connectionInfo.asStateFlow()
+
+    private val _authChallenge = MutableStateFlow<AuthChallengeRequest?>(null)
+    val authChallenge: StateFlow<AuthChallengeRequest?> = _authChallenge.asStateFlow()
+
+    fun clearAuthChallenge() {
+        _authChallenge.value = null
+    }
     
     private val _stats = MutableStateFlow(TrafficStats())
     val stats: StateFlow<TrafficStats> = _stats.asStateFlow()
@@ -81,7 +91,11 @@ class TunnelEngine {
         upstreamProxyUser: String = "",
         upstreamProxyPass: String = "",
         upstreamProxyAllowCleartext: Boolean = false,
-        interceptDns: Boolean = false
+        interceptDns: Boolean = false,
+        privateKeyPassword: String = "",
+        challengeResponse: String = "",
+        dynamicChallengeCookie: String = "",
+        seamlessTunnel: Boolean = true
     ): Boolean {
         handleLock.writeLock().lock()
         try {
@@ -95,6 +109,8 @@ class TunnelEngine {
             lastStatsTime = 0L
             lastBytesIn = 0L
             lastBytesOut = 0L
+            _connectionInfo.value = null
+            _authChallenge.value = null
             _state.value = TunnelState.Connecting()
             return try {
                 nativeConnect(
@@ -114,7 +130,11 @@ class TunnelEngine {
                     upstreamProxyUser,
                     upstreamProxyPass,
                     upstreamProxyAllowCleartext,
-                    interceptDns
+                    interceptDns,
+                    privateKeyPassword,
+                    challengeResponse,
+                    dynamicChallengeCookie,
+                    seamlessTunnel
                 ) == 0
             } catch (t: Throwable) {
                 Log.e(TAG, "nativeConnect threw exception", t)
@@ -132,6 +152,8 @@ class TunnelEngine {
             if (nativeHandle == 0L) return
             nativeDisconnect(nativeHandle)
             _state.value = TunnelState.Disconnected
+            _connectionInfo.value = null
+            _authChallenge.value = null
             lastStatsTime = 0L
             lastBytesIn = 0L
             lastBytesOut = 0L
@@ -140,6 +162,28 @@ class TunnelEngine {
             udpConnectionCallbacks.clear()
         } finally {
             handleLock.writeLock().unlock()
+        }
+    }
+
+    fun pause(reason: String = "paused") {
+        if (!handleLock.readLock().tryLock()) return
+        try {
+            if (nativeHandle != 0L) {
+                nativePause(nativeHandle, reason)
+            }
+        } finally {
+            handleLock.readLock().unlock()
+        }
+    }
+
+    fun resume() {
+        if (!handleLock.readLock().tryLock()) return
+        try {
+            if (nativeHandle != 0L) {
+                nativeResume(nativeHandle)
+            }
+        } finally {
+            handleLock.readLock().unlock()
         }
     }
     
@@ -253,12 +297,22 @@ class TunnelEngine {
     @androidx.annotation.Keep
     fun onVpnStateChanged(state: Int, message: String) {
         if (BuildConfig.DEBUG) Log.d(TAG, "VPN state changed: $state - $message")
+        TunnelLogBuffer.log(
+            level = if (state == 4) TunnelLogBuffer.LEVEL_ERROR else TunnelLogBuffer.LEVEL_INFO,
+            tag = "State",
+            message = message.ifBlank { "State=$state" }
+        )
         _state.value = when (state) {
-            0 -> TunnelState.Disconnected
+            0 -> {
+                _connectionInfo.value = null
+                TunnelState.Disconnected
+            }
             1 -> TunnelState.Connecting(message)
             2 -> TunnelState.Connected(serverAddress = message)
             3 -> TunnelState.Reconnecting(reason = message)
+            5 -> TunnelState.Paused(reason = message)
             4 -> {
+                _connectionInfo.value = null
                 val isRecoverable = !message.contains("AUTH_FAILED", ignoreCase = true) &&
                         !message.contains("Config error", ignoreCase = true) &&
                         !message.contains("FATAL", ignoreCase = true) &&
@@ -267,6 +321,50 @@ class TunnelEngine {
             }
             else -> TunnelState.Error("Unknown state: $state", isRecoverable = false)
         }
+    }
+
+    @androidx.annotation.Keep
+    fun onAuthRequired(type: String, prompt: String, echo: Boolean, cookie: String) {
+        TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "Auth", "Challenge required: $type")
+        _authChallenge.value = AuthChallengeRequest(
+            type = type,
+            prompt = prompt,
+            echo = echo,
+            cookie = cookie
+        )
+    }
+
+    @androidx.annotation.Keep
+    fun onConnectionInfo(
+        serverHost: String,
+        serverPort: String,
+        serverProto: String,
+        serverIp: String,
+        vpnIp4: String,
+        vpnIp6: String,
+        gw4: String,
+        gw6: String,
+        clientIp: String,
+        tunName: String
+    ) {
+        val info = TunnelConnectionInfo(
+            serverHost = serverHost,
+            serverPort = serverPort,
+            serverProto = serverProto,
+            serverIp = serverIp,
+            vpnIp4 = vpnIp4,
+            vpnIp6 = vpnIp6,
+            gw4 = gw4,
+            gw6 = gw6,
+            clientIp = clientIp,
+            tunName = tunName
+        )
+        _connectionInfo.value = info
+        TunnelLogBuffer.log(
+            TunnelLogBuffer.LEVEL_INFO,
+            "Session",
+            "Connected server=${info.serverIp.ifBlank { info.serverHost }}:${info.serverPort}/${info.serverProto} vpn4=${info.vpnIp4} vpn6=${info.vpnIp6.ifBlank { "none" }}"
+        )
     }
     
     @androidx.annotation.Keep
@@ -315,6 +413,7 @@ class TunnelEngine {
     
     @androidx.annotation.Keep
     fun onLog(level: Int, message: String) {
+        TunnelLogBuffer.log(level, "Core", message)
         when {
             level <= 1 -> Log.e(TAG, message)
             level == 2 -> Log.w(TAG, message)
@@ -416,9 +515,15 @@ class TunnelEngine {
         upstreamProxyUser: String,
         upstreamProxyPass: String,
         upstreamProxyAllowCleartext: Boolean,
-        interceptDns: Boolean
+        interceptDns: Boolean,
+        privateKeyPassword: String,
+        challengeResponse: String,
+        dynamicChallengeCookie: String,
+        seamlessTunnel: Boolean
     ): Int
     private external fun nativeDisconnect(handle: Long)
+    private external fun nativePause(handle: Long, reason: String)
+    private external fun nativeResume(handle: Long)
     private external fun nativeDestroy(handle: Long)
     private external fun nativeSetCustomDns(handle: Long, dns1: String, dns2: String)
     private external fun nativeOpenConnection(handle: Long, host: String, port: Int, callbackId: Long): Int

@@ -81,12 +81,20 @@ fun MainScreen(viewModel: MainViewModel) {
     val themeMode by viewModel.themeMode.collectAsState()
     val tunnelMode by viewModel.tunnelMode.collectAsState()
     val stagedImport by viewModel.stagedImport.collectAsState()
+    val authChallenge by viewModel.authChallenge.collectAsState()
+    val captivePortalDetected by viewModel.captivePortalDetected.collectAsState()
+    val importFromUrlLoading by viewModel.importFromUrlLoading.collectAsState()
+    val importUrlError by viewModel.importUrlError.collectAsState()
     val confirmOnDisconnect by viewModel.settings.confirmOnDisconnect.collectAsState(initial = false)
+    val confirmationMode by viewModel.settings.confirmationMode.collectAsState(initial = AppSettings.CONFIRM_NONE)
 
     val context = LocalContext.current
     var showSettings by remember { mutableStateOf(false) }
+    var showLogs by remember { mutableStateOf(false) }
     var showProfileManager by remember { mutableStateOf(false) }
+    var showImportUrlDialog by remember { mutableStateOf(false) }
     var showDisconnectConfirmDialog by remember { mutableStateOf(false) }
+    var showReconnectConfirmDialog by remember { mutableStateOf(false) }
     var isDisconnecting by remember { mutableStateOf(false) }
     var profileToEdit by remember { mutableStateOf<OvpnProfile?>(null) }
 
@@ -103,9 +111,62 @@ fun MainScreen(viewModel: MainViewModel) {
     }
 
     if (showCredentialsDialog) {
+        val prof = activeProfile
         CredentialsDialog(
-            onConfirm = { username, password -> viewModel.connectWithCredentials(username, password) },
+            requireUserPass = prof?.hasAuth ?: true,
+            requireKeyPassphrase = prof?.requiresPrivateKeyPassphrase ?: false,
+            initialUsername = prof?.inlineUsername.orEmpty(),
+            onConfirm = { username, password, keyPass, remember ->
+                viewModel.connectWithCredentials(username, password, keyPass, remember)
+            },
             onDismiss = { viewModel.dismissCredentialsDialog() }
+        )
+    }
+
+    authChallenge?.let { req ->
+        AuthChallengeDialog(
+            request = req,
+            onSubmit = { response, remember -> viewModel.submitAuthChallenge(response, remember) },
+            onDismiss = { viewModel.dismissAuthChallenge() }
+        )
+    }
+
+    if (showImportUrlDialog) {
+        ImportUrlDialog(
+            isLoading = importFromUrlLoading,
+            errorMessage = importUrlError,
+            onClearError = { viewModel.clearImportUrlError() },
+            onFetch = { url ->
+                viewModel.importProfileFromUrl(url) { ok ->
+                    if (ok) showImportUrlDialog = false
+                }
+            },
+            onDismiss = {
+                viewModel.clearImportUrlError()
+                showImportUrlDialog = false
+            }
+        )
+    }
+
+    if (showReconnectConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showReconnectConfirmDialog = false },
+            title = { Text("Reconnect VPN?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Reconnect to ${activeProfile?.name ?: "the active profile"}?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showReconnectConfirmDialog = false
+                    viewModel.reconnect()
+                }) { Text("Reconnect") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReconnectConfirmDialog = false }) { Text("Cancel") }
+            }
         )
     }
 
@@ -185,11 +246,16 @@ fun MainScreen(viewModel: MainViewModel) {
         )
     }
 
+    LaunchedEffect(importResult) {
+        val result = importResult
+        if (result != null && result.errors.isEmpty() && result.warnings.isEmpty()) {
+            viewModel.clearImportResult()
+        }
+    }
+
     importResult?.let { result ->
         if (result.errors.isNotEmpty() || result.warnings.isNotEmpty()) {
             ImportResultDialog(result = result, onDismiss = { viewModel.clearImportResult() })
-        } else {
-            viewModel.clearImportResult()
         }
     }
 
@@ -263,6 +329,17 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
+    if (showLogs) {
+        LogsScreen(
+            viewModel = viewModel,
+            onBack = { showLogs = false },
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+        )
+        return
+    }
+
     AnimatedContent(
         targetState = showSettings,
         transitionSpec = {
@@ -305,7 +382,11 @@ fun MainScreen(viewModel: MainViewModel) {
                 onBack = { showSettings = false },
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background)
+                    .background(MaterialTheme.colorScheme.background),
+                onOpenLogs = {
+                    showSettings = false
+                    showLogs = true
+                }
             )
         } else {
             Scaffold(
@@ -344,6 +425,15 @@ fun MainScreen(viewModel: MainViewModel) {
                     }
                 },
                 actions = {
+                    // Live logs viewer button
+                    IconButton(onClick = { showLogs = true }) {
+                        Icon(
+                            imageVector = Icons.Default.Terminal,
+                            contentDescription = "Connection Logs",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
                     // Quick theme toggle
                     IconButton(
                         onClick = {
@@ -396,6 +486,33 @@ fun MainScreen(viewModel: MainViewModel) {
                 onEdit = { activeProfile?.let { profileToEdit = it } }
             )
 
+            if (captivePortalDetected) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WifiFind,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Captive portal detected on this Wi-Fi network. Sign in to the network before using the VPN.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.weight(1f))
 
             // Central Hero Power Button
@@ -423,7 +540,15 @@ fun MainScreen(viewModel: MainViewModel) {
                 tunnelState = tunnelState,
                 trafficStats = trafficStats,
                 viewModel = viewModel,
-                onRetry = { viewModel.connect() }
+                onRetry = {
+                    val confirmReconn = confirmationMode == AppSettings.CONFIRM_RECONNECT ||
+                        confirmationMode == AppSettings.CONFIRM_ALL
+                    if (confirmReconn && tunnelState is TunnelState.Connected) {
+                        showReconnectConfirmDialog = true
+                    } else {
+                        viewModel.reconnect()
+                    }
+                }
             )
 
             Spacer(modifier = Modifier.height(24.dp))
@@ -441,11 +566,35 @@ fun MainScreen(viewModel: MainViewModel) {
                 onEdit = { profile ->
                     profileToEdit = profile
                 },
+                onPinShortcut = { profile ->
+                    val sm = context.getSystemService(android.content.pm.ShortcutManager::class.java)
+                    if (sm != null && sm.isRequestPinShortcutSupported) {
+                        val shortcutIntent = android.content.Intent(context, MainActivity::class.java).apply {
+                            action = MainActivity.ACTION_CONNECT_SHORTCUT
+                            putExtra(MainActivity.EXTRA_SHORTCUT_PROFILE_ID, profile.id)
+                            flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        }
+                        val info = android.content.pm.ShortcutInfo.Builder(context, "profile_${profile.id}")
+                            .setShortLabel(profile.name.take(18))
+                            .setLongLabel("Connect ${profile.name}")
+                            .setIcon(android.graphics.drawable.Icon.createWithResource(context, R.mipmap.ic_launcher))
+                            .setIntent(shortcutIntent)
+                            .build()
+                        sm.requestPinShortcut(info, null)
+                        Toast.makeText(context, "Shortcut requested for ${profile.name}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "Pinned shortcuts not supported by launcher", Toast.LENGTH_SHORT).show()
+                    }
+                },
                 onDelete = { id ->
                     viewModel.deleteProfile(id)
                 },
                 onImport = {
                     filePickerLauncher.launch(arrayOf("*/*"))
+                },
+                onImportUrl = {
+                    showProfileManager = false
+                    showImportUrlDialog = true
                 },
                 onDismiss = { showProfileManager = false }
             )
@@ -453,8 +602,15 @@ fun MainScreen(viewModel: MainViewModel) {
 
         // Profile Editor Dialog
         profileToEdit?.let { prof ->
+            var savedCredsPresent by remember(prof.id) { mutableStateOf(viewModel.hasSavedCredentials(prof.id)) }
             EditProfileDialog(
                 profile = prof,
+                hasSavedCredentials = savedCredsPresent,
+                onClearSavedCredentials = {
+                    viewModel.clearSavedCredentials(prof.id)
+                    savedCredsPresent = false
+                    Toast.makeText(context, "Saved credentials removed", Toast.LENGTH_SHORT).show()
+                },
                 onSave = { id, name, host, port, proto, user, pass ->
                     viewModel.updateProfile(id, name, host, port, proto, user, pass)
                     profileToEdit = null

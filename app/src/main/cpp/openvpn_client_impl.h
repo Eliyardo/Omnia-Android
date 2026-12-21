@@ -41,6 +41,7 @@ public:
     bool tun_builder_set_allow_family(int af, bool allow) override;
     bool tun_builder_set_allow_local_dns(bool allow) override;
     int tun_builder_establish() override;
+    void tun_builder_establish_lite() override;
     bool tun_builder_persist() override;
 
     // OpenVPNClient pure virtual / callback overrides

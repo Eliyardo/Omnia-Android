@@ -17,6 +17,7 @@ import android.widget.Toast
 import androidx.annotation.RequiresApi
 import com.eliyardo.omnia.R
 import com.eliyardo.omnia.profile.ProfileManager
+import com.eliyardo.omnia.security.CredentialStore
 import com.eliyardo.omnia.settings.AppSettings
 import com.eliyardo.omnia.tunnel.TunnelState
 import com.eliyardo.omnia.ui.MainActivity
@@ -35,6 +36,7 @@ class OmniaTileService : TileService() {
     private val settings by lazy { AppSettings(applicationContext) }
     private var proxyService: ProxyVpnService? = null
     private var isBound = false
+    private var bindRequested = false
     private var stateCollectJob: Job? = null
 
     private val serviceConnection = object : ServiceConnection {
@@ -60,25 +62,33 @@ class OmniaTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        try {
-            val intent = Intent(this, ProxyVpnService::class.java)
-            bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not bind to service in onStartListening", e)
+        if (!bindRequested) {
+            try {
+                val intent = Intent(this, ProxyVpnService::class.java)
+                bindRequested = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+            } catch (e: Exception) {
+                bindRequested = false
+                Log.w(TAG, "Could not bind to service in onStartListening", e)
+            }
         }
     }
 
     override fun onStopListening() {
         stateCollectJob?.cancel()
         stateCollectJob = null
-        if (isBound) {
+        unbindIfNeeded()
+        super.onStopListening()
+    }
+
+    private fun unbindIfNeeded() {
+        if (bindRequested || isBound) {
             try {
                 unbindService(serviceConnection)
             } catch (_: Exception) {}
+            bindRequested = false
             isBound = false
             proxyService = null
         }
-        super.onStopListening()
     }
 
     override fun onClick() {
@@ -125,12 +135,22 @@ class OmniaTileService : TileService() {
                 return@launch
             }
 
-            if (active.hasAuth && !active.hasInlineCredentials) {
+            val savedCreds = withContext(Dispatchers.IO) {
+                CredentialStore.getInstance(applicationContext).load(active.id)
+            }
+            val effectiveUser = active.inlineUsername?.takeIf { it.isNotBlank() } ?: savedCreds?.username
+            val effectivePass = active.inlinePassword?.takeIf { it.isNotEmpty() } ?: savedCreds?.password
+            val effectiveKeyPass = savedCreds?.privateKeyPassword?.takeIf { it.isNotEmpty() }
+
+            val missingAuth = active.hasAuth && (effectiveUser.isNullOrBlank() || effectivePass.isNullOrEmpty())
+            val missingKeyPass = active.requiresPrivateKeyPassphrase && effectiveKeyPass.isNullOrEmpty()
+            val missingChallenge = !active.staticChallenge.isNullOrBlank()
+            if (missingAuth || missingKeyPass || missingChallenge) {
                 val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 }
                 launchActivityAndCollapseTile(launchIntent)
-                Toast.makeText(applicationContext, "Credentials required. Please connect via app.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(applicationContext, "Authentication required. Please connect via app.", Toast.LENGTH_SHORT).show()
                 return@launch
             }
 
@@ -158,8 +178,9 @@ class OmniaTileService : TileService() {
                 context = applicationContext,
                 profileId = active.id,
                 profileContent = content,
-                username = active.inlineUsername,
-                password = active.inlinePassword
+                username = effectiveUser,
+                password = effectivePass,
+                privateKeyPassword = effectiveKeyPass
             )
 
             try {
@@ -186,6 +207,12 @@ class OmniaTileService : TileService() {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     tile.subtitle = "Connected"
+                }
+            }
+            is TunnelState.Paused -> {
+                tile.state = Tile.STATE_ACTIVE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    tile.subtitle = "Paused"
                 }
             }
             is TunnelState.Connecting, is TunnelState.Reconnecting -> {
@@ -220,6 +247,9 @@ class OmniaTileService : TileService() {
     }
 
     override fun onDestroy() {
+        stateCollectJob?.cancel()
+        stateCollectJob = null
+        unbindIfNeeded()
         serviceScope.cancel()
         super.onDestroy()
     }

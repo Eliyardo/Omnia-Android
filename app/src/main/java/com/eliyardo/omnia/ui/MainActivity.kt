@@ -25,6 +25,11 @@ import com.eliyardo.omnia.ui.theme.OmniaTheme
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        const val ACTION_CONNECT_SHORTCUT = "com.eliyardo.omnia.action.CONNECT_SHORTCUT"
+        const val EXTRA_SHORTCUT_PROFILE_ID = "shortcut_profile_id"
+    }
+
     private val viewModel: MainViewModel by viewModels()
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -59,7 +64,9 @@ class MainActivity : ComponentActivity() {
                 ActivityResultContracts.StartActivityForResult()
             ) { result ->
                 if (result.resultCode == RESULT_OK) {
-                    viewModel.connect()
+                    viewModel.resumePendingConsentConnect()
+                } else {
+                    viewModel.clearPendingConsentConnect()
                 }
                 viewModel.clearVpnConsent()
             }
@@ -67,6 +74,14 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(vpnConsentIntent) {
                 vpnConsentIntent?.let { intent ->
                     vpnConsentLauncher.launch(intent)
+                }
+            }
+
+            val shouldMinimize by viewModel.shouldMinimize.collectAsState()
+            LaunchedEffect(shouldMinimize) {
+                if (shouldMinimize) {
+                    viewModel.consumeMinimize()
+                    moveTaskToBack(true)
                 }
             }
 
@@ -88,10 +103,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_VIEW) {
-            intent.data?.let { uri ->
-                viewModel.stageExternalImport(uri)
-                intent.action = null // Consume action to prevent re-staging on rotation or restore
+        when (intent?.action) {
+            Intent.ACTION_VIEW -> {
+                intent.data?.let { uri ->
+                    viewModel.stageExternalImport(uri)
+                    intent.action = null // Consume action to prevent re-staging on rotation or restore
+                }
+            }
+            ACTION_CONNECT_SHORTCUT -> {
+                val profileId = intent.getStringExtra(EXTRA_SHORTCUT_PROFILE_ID)
+                intent.action = null
+                if (!profileId.isNullOrBlank()) {
+                    viewModel.connectByShortcut(profileId)
+                }
             }
         }
     }

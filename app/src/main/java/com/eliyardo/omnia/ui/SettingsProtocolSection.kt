@@ -23,7 +23,11 @@ internal fun ProtocolSettingsSection(
     autoReconnect: Boolean,
     reconnectDelayText: String,
     blockTrafficOnDrop: Boolean,
-    confirmOnDisconnect: Boolean,
+    seamlessTunnel: Boolean,
+    batterySaver: Boolean,
+    captivePortalDetection: Boolean,
+    shortcutMinimize: Boolean,
+    confirmationMode: String,
     onProtocolOverrideChange: (String) -> Unit,
     onConnectionTimeoutChange: (Int) -> Unit,
     onSecurityLevelChange: (String) -> Unit,
@@ -31,7 +35,11 @@ internal fun ProtocolSettingsSection(
     onAutoReconnectChange: (Boolean) -> Unit,
     onReconnectDelayChange: (String) -> Unit,
     onBlockTrafficOnDropChange: (Boolean) -> Unit,
-    onConfirmOnDisconnectChange: (Boolean) -> Unit
+    onSeamlessTunnelChange: (Boolean) -> Unit,
+    onBatterySaverChange: (Boolean) -> Unit,
+    onCaptivePortalDetectionChange: (Boolean) -> Unit,
+    onShortcutMinimizeChange: (Boolean) -> Unit,
+    onConfirmationModeChange: (String) -> Unit
 ) {
     SettingsSectionCard(
         icon = Icons.Default.VpnKey,
@@ -160,10 +168,56 @@ internal fun ProtocolSettingsSection(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
         SettingsSwitchRow(
-            title = "Confirm on Disconnect",
-            subtitle = "Show confirmation dialog before terminating active connection",
-            checked = confirmOnDisconnect,
-            onCheckedChange = onConfirmOnDisconnectChange
+            title = "Seamless Tunnel (Persist TUN)",
+            subtitle = "Keep TUN interface active across pauses and reconnects to prevent leak windows during handoffs",
+            checked = seamlessTunnel,
+            onCheckedChange = onSeamlessTunnelChange
+        )
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        SettingsSwitchRow(
+            title = "Battery Saver (Pause on Screen Off)",
+            subtitle = if (seamlessTunnel || blockTrafficOnDrop) {
+                "Pauses tunnel when screen turns off. Note: internet is blocked while paused if Seamless Tunnel or Kill Switch is on."
+            } else {
+                "Automatically pauses the tunnel when the screen turns off and resumes on wake"
+            },
+            checked = batterySaver,
+            onCheckedChange = onBatterySaverChange
+        )
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        SettingsSwitchRow(
+            title = "Captive Portal Detection",
+            subtitle = "Warn when the underlying Wi-Fi requires a login page (uses Android network capability checks, zero extra traffic)",
+            checked = captivePortalDetection,
+            onCheckedChange = onCaptivePortalDetectionChange
+        )
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        SettingsSwitchRow(
+            title = "Minimize After Shortcut Connect",
+            subtitle = "Automatically send app to background when connecting via a pinned home-screen shortcut",
+            checked = shortcutMinimize,
+            onCheckedChange = onShortcutMinimizeChange
+        )
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        SettingsRadioGroup(
+            title = "Confirmation Dialogs",
+            subtitle = "Prompt before disrupting an active VPN session",
+            options = listOf(
+                Triple(AppSettings.CONFIRM_NONE, "None", "Connect, reconnect, and disconnect immediately"),
+                Triple(AppSettings.CONFIRM_DISCONNECT, "On Disconnect", "Ask before disconnecting an active tunnel"),
+                Triple(AppSettings.CONFIRM_RECONNECT, "On Reconnect", "Ask before manually reconnecting"),
+                Triple(AppSettings.CONFIRM_ALL, "All", "Ask before both disconnecting and reconnecting")
+            ),
+            selectedValue = confirmationMode,
+            onSelect = onConfirmationModeChange
         )
     }
 }

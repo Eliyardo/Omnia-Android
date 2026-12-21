@@ -31,6 +31,7 @@ class ProfileManager(private val context: Context) {
         private val VALID_HOST_REGEX = Regex("^[a-zA-Z0-9._:\\[\\]-]+$")
         private val VALID_PROTOCOLS = setOf("udp", "tcp", "udp4", "tcp4", "udp6", "tcp6", "udp-client", "tcp-client")
 
+        @android.annotation.SuppressLint("StaticFieldLeak") // Holds applicationContext only
         @Volatile
         private var instance: ProfileManager? = null
 
@@ -69,6 +70,7 @@ class ProfileManager(private val context: Context) {
             val lines = original.lines()
             var remoteUpdated = false
             var protoUpdated = false
+            var hadStandaloneAuth = false
             val cleanedLines = mutableListOf<String>()
 
             var inAuthBlock = false
@@ -126,6 +128,7 @@ class ProfileManager(private val context: Context) {
 
                 // Handle standalone auth-user-pass (exact token match so other directives prefixed with auth-user-pass are preserved)
                 if (directive == "auth-user-pass") {
+                    hadStandaloneAuth = true
                     continue
                 }
 
@@ -142,12 +145,14 @@ class ProfileManager(private val context: Context) {
                 cleanedLines.add(1, "proto $safeProto")
             }
 
-            // Add updated credentials if username provided
+            // Add updated credentials if username provided; preserve standalone auth-user-pass when unchanged (null)
             if (!safeUsername.isNullOrBlank()) {
                 cleanedLines.add("<auth-user-pass>")
                 cleanedLines.add(safeUsername)
                 cleanedLines.add(safePassword ?: "")
                 cleanedLines.add("</auth-user-pass>")
+            } else if (safeUsername == null && safePassword == null && hadStandaloneAuth) {
+                cleanedLines.add("auth-user-pass")
             }
 
             return cleanedLines.joinToString("\n")
@@ -468,6 +473,7 @@ class ProfileManager(private val context: Context) {
                 tmpFile.delete()
                 stagingFile.delete()
                 metaFile.delete()
+                com.eliyardo.omnia.security.CredentialStore.getInstance(context).clear(profileId)
                 Log.d(TAG, "Deleted profile $profileId files")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed deleting profile files from disk", e)
@@ -514,6 +520,10 @@ class ProfileManager(private val context: Context) {
             }
 
             val existing = _profiles.value.find { it.id == id }
+            if (existing != null && !existing.remoteHost.equals(profile.remoteHost, ignoreCase = true)) {
+                // Never send credentials saved for a previous server host to a new host
+                com.eliyardo.omnia.security.CredentialStore.getInstance(context).clear(id)
+            }
             val safeName = newName.replace("\r", "").replace("\n", " ").trim().ifEmpty { existing?.name ?: "Profile" }
             val updatedProfile = profile.copy(
                 id = id,

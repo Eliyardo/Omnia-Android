@@ -43,6 +43,8 @@ struct TunnelCallbacks {
     jmethodID onEstablishVpn = nullptr;
     jmethodID onServerDnsPushed = nullptr;
     jmethodID onTunDnsQuery = nullptr;
+    jmethodID onAuthRequired = nullptr;
+    jmethodID onConnectionInfo = nullptr;
 
     JNIEnv* getEnv();
     void log(int level, const char* fmt, ...);
@@ -63,6 +65,12 @@ struct TunnelCallbacks {
                      const std::vector<std::string>& excludedRoutes);
     void serverDnsPushed(const std::vector<std::string>& dns);
     std::vector<uint8_t> tunDnsQuery(const uint8_t* query, int length);
+    void authRequired(const std::string& type, const std::string& prompt, bool echo, const std::string& cookie);
+    void connectionInfoUpdated(const std::string& serverHost, const std::string& serverPort,
+                               const std::string& serverProto, const std::string& serverIp,
+                               const std::string& vpnIp4, const std::string& vpnIp6,
+                               const std::string& gw4, const std::string& gw6,
+                               const std::string& clientIp, const std::string& tunName);
 };
 
 /*
@@ -86,6 +94,7 @@ struct TunnelConnection {
     /* State */
     std::atomic<bool> connected{false};
     std::atomic<bool> closing{false};
+    std::atomic<bool> tcpAborted{false};
 
     long callbackId = 0;
 };
@@ -112,8 +121,14 @@ public:
                 const std::string& upstreamProxyUser = "",
                 const std::string& upstreamProxyPass = "",
                 bool upstreamProxyAllowCleartext = true,
-                bool interceptDns = false);
+                bool interceptDns = false,
+                const std::string& privateKeyPassword = "",
+                const std::string& challengeResponse = "",
+                const std::string& dynamicChallengeCookie = "",
+                bool seamlessTunnel = true);
     void disconnect();
+    void pause(const std::string& reason);
+    void resume();
     void destroy();
     void setCustomDns(const std::string& dns1, const std::string& dns2);
 
@@ -140,6 +155,8 @@ public:
                              const std::vector<std::string>& dns, int mtu = 1500);
     int wrapTunFdForDnsIntercept(int realTunFd);
     bool isDnsInterceptEnabled() const { return interceptDnsEnabled.load(); }
+    bool isSeamlessTunnelEnabled() const { return seamlessTunnelEnabled.load(); }
+    void requestConnectionInfoFetch() { fetchConnectionInfoPending.store(true); }
 
     std::shared_ptr<TunnelConnection> getConnection(int connId);
 
@@ -166,9 +183,10 @@ private:
     std::atomic<bool> interceptDnsEnabled{false};
     std::atomic<bool> dnsShimRunning{false};
     int dnsShimFd[2] = {-1, -1}; /* socketpair: [0]=core side, [1]=shim side */
-    int tunRealFd = -1;          /* real Android tun0 dup fd owned and closed by shim */
+    std::atomic<int> tunRealFd{-1}; /* real Android tun0 dup fd owned and closed by shim */
     std::mutex tunWriteMutex;
     std::mutex dnsShimMutex;
+    std::mutex dnsShimLifecycleMutex;
     std::thread dnsShimThread;
     std::mutex dnsQueueMutex;
     std::condition_variable dnsQueueCv;
@@ -177,18 +195,27 @@ private:
     void dnsShimLoop(int realFd, int shimFd);
     void dnsWorkerLoop();
     void stopDnsShim();
+    void stopDnsShimLocked();
     void handleInterceptedDnsPacket(const std::vector<uint8_t>& packet, int realFd);
 
     /* OpenVPN 3 Core client and thread */
+    std::mutex ovpnClientMutex;
     std::unique_ptr<OpenVpnClientImpl> ovpnClient;
     std::thread ovpnThread;
+    std::atomic<bool> seamlessTunnelEnabled{true};
+    std::atomic<bool> fetchConnectionInfoPending{false};
     void runOpenVpn(const std::string& profile, const std::string& username, const std::string& password,
+                    bool isTunMode,
                     const std::string& securityLevel, bool enforceTls13,
                     const std::string& protoOverride, int connTimeout,
                     bool ipv6Enabled, bool bypassLanTun,
                     const std::string& upstreamProxyHost, int upstreamProxyPort,
                     const std::string& upstreamProxyUser, const std::string& upstreamProxyPass,
-                    bool upstreamProxyAllowCleartext);
+                    bool upstreamProxyAllowCleartext,
+                    const std::string& privateKeyPassword,
+                    const std::string& challengeResponse,
+                    const std::string& dynamicChallengeCookie,
+                    bool seamlessTunnel);
 
     /* Traffic stats */
     std::atomic<uint64_t> bytesIn{0};

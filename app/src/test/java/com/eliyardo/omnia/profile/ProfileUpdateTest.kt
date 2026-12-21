@@ -124,4 +124,18 @@ class ProfileUpdateTest {
             password = null
         )
     }
+
+    @Test
+    fun testUpdateRawContentPreservesStandaloneAuthUserPassWhenUnchanged() {
+        val original = "client\nremote vpn.example.com 1194\nproto udp\nauth-user-pass\n"
+        val updated = ProfileManager.updateRawContent(
+            original = original,
+            host = "vpn2.example.com",
+            port = 443,
+            proto = "tcp",
+            username = null,
+            password = null
+        )
+        assertTrue("Standalone auth-user-pass should be preserved when creds unchanged", updated.lines().any { it.trim() == "auth-user-pass" })
+    }
 }

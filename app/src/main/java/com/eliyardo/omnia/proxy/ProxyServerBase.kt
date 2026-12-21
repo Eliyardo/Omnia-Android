@@ -6,7 +6,6 @@ import com.eliyardo.omnia.settings.AppSettings
 import com.eliyardo.omnia.tunnel.TunnelEngine
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.selects.select
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -31,7 +30,7 @@ abstract class ProxyServerBase(
     protected val authRequired: Boolean,
     protected val authUsername: String,
     protected val authPassword: String,
-    protected val remoteDns: Boolean
+    @Volatile var remoteDns: Boolean
 ) {
     companion object {
         const val BUFFER_SIZE = 32768
@@ -205,6 +204,7 @@ abstract class ProxyServerBase(
         try {
             coroutineScope {
                 val clientToTunnel = launch(proxyDispatcher) {
+                    var failed = false
                     try {
                         val buffer = ByteArray(BUFFER_SIZE)
                         while (!connectionClosed.get() && running.get()) {
@@ -213,13 +213,17 @@ abstract class ProxyServerBase(
                             val sent = tunnelEngine.sendData(connId, buffer, 0, read)
                             if (sent < 0) {
                                 Log.w(tag, "sendData failed / buffer overflow; closing conn $connId")
+                                failed = true
                                 break
                             }
                         }
                     } catch (_: IOException) {
-                        // Client disconnected
+                        failed = true
                     } finally {
-                        tunnelEngine.closeConnection(connId)
+                        // On clean client EOF (TCP half-close), let tunnelToClient finish draining server response
+                        if (failed) {
+                            tunnelEngine.closeConnection(connId)
+                        }
                     }
                 }
 
@@ -237,13 +241,9 @@ abstract class ProxyServerBase(
                     }
                 }
 
-                select<Unit> {
-                    clientToTunnel.onJoin {}
-                    tunnelToClient.onJoin {}
-                }
-
+                // Wait for the server->client direction to finish (or client error/disconnect closing socket)
+                tunnelToClient.join()
                 clientToTunnel.cancel()
-                tunnelToClient.cancel()
             }
         } catch (e: Exception) {
             Log.d(tag, "Relay ended: ${e.message}")

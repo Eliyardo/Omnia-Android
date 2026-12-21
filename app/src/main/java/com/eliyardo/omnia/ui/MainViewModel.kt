@@ -12,11 +12,16 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.eliyardo.omnia.profile.OvpnProfile
 import com.eliyardo.omnia.profile.ProfileManager
+import com.eliyardo.omnia.profile.ProfileUrlFetcher
 import com.eliyardo.omnia.profile.ProfileValidationResult
+import com.eliyardo.omnia.security.CredentialStore
 import com.eliyardo.omnia.service.ProxyVpnService
 import com.eliyardo.omnia.settings.AppSettings
+import com.eliyardo.omnia.tunnel.AuthChallengeRequest
 import com.eliyardo.omnia.tunnel.ProxyState
+import com.eliyardo.omnia.tunnel.TunnelConnectionInfo
 import com.eliyardo.omnia.tunnel.TunnelEngine
+import com.eliyardo.omnia.tunnel.TunnelLogBuffer
 import com.eliyardo.omnia.OmniaApp
 import com.eliyardo.omnia.tunnel.TunnelState
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +38,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val profileManager = ProfileManager.getInstance(application)
+    val credentialStore = CredentialStore.getInstance(application)
     val settings = AppSettings(application)
 
     val tunnelMode: StateFlow<String> = settings.tunnelMode.stateIn(
@@ -47,6 +53,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = AppSettings.THEME_SYSTEM
     )
 
+    @android.annotation.SuppressLint("StaticFieldLeak") // Bound service reference cleared in onServiceDisconnected/onCleared
     private var service: ProxyVpnService? = null
     private var bound = false
 
@@ -81,8 +88,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _trafficStats = MutableStateFlow(TunnelEngine.TrafficStats())
     val trafficStats: StateFlow<TunnelEngine.TrafficStats> = _trafficStats.asStateFlow()
 
+    private val _connectionInfo = MutableStateFlow<TunnelConnectionInfo?>(null)
+    val connectionInfo: StateFlow<TunnelConnectionInfo?> = _connectionInfo.asStateFlow()
+
+    private val _authChallenge = MutableStateFlow<AuthChallengeRequest?>(null)
+    val authChallenge: StateFlow<AuthChallengeRequest?> = _authChallenge.asStateFlow()
+
+    private val _captivePortalDetected = MutableStateFlow(false)
+    val captivePortalDetected: StateFlow<Boolean> = _captivePortalDetected.asStateFlow()
+
+    private val _shouldMinimize = MutableStateFlow(false)
+    val shouldMinimize: StateFlow<Boolean> = _shouldMinimize.asStateFlow()
+
+    private val _importFromUrlLoading = MutableStateFlow(false)
+    val importFromUrlLoading: StateFlow<Boolean> = _importFromUrlLoading.asStateFlow()
+
+    private val _importUrlError = MutableStateFlow<String?>(null)
+    val importUrlError: StateFlow<String?> = _importUrlError.asStateFlow()
+
     private val _showCredentialsDialog = MutableStateFlow(false)
     val showCredentialsDialog: StateFlow<Boolean> = _showCredentialsDialog.asStateFlow()
+
+    private data class PendingConnectCreds(
+        val username: String?,
+        val password: String?,
+        val privateKeyPassword: String?,
+        val challengeResponse: String?,
+        val dynamicChallengeCookie: String?,
+        val fromShortcut: Boolean
+    )
+
+    private var lastConnectProfileId: String? = null
+    private var lastConnectUsername: String? = null
+    private var lastConnectPassword: String? = null
+    private var lastConnectKeyPassword: String? = null
+    private var pendingConsentCreds: PendingConnectCreds? = null
+    private var pendingShortcutConnect: Boolean = false
+
+    private fun clearCachedConnectCreds() {
+        lastConnectProfileId = null
+        lastConnectUsername = null
+        lastConnectPassword = null
+        lastConnectKeyPassword = null
+    }
 
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
@@ -121,6 +169,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _trafficStats.value = stats
                 }
             })
+            serviceCollectJobs.add(viewModelScope.launch {
+                service?.tunnelEngine?.connectionInfo?.collect { info ->
+                    _connectionInfo.value = info
+                }
+            })
+            serviceCollectJobs.add(viewModelScope.launch {
+                service?.tunnelEngine?.authChallenge?.collect { req ->
+                    if (req != null) {
+                        _authChallenge.value = req
+                    }
+                }
+            })
+            serviceCollectJobs.add(viewModelScope.launch {
+                service?.captivePortalDetected?.collect { detected ->
+                    _captivePortalDetected.value = detected
+                }
+            })
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -129,6 +194,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             service = null
             bound = false
             _tunnelState.value = TunnelState.Disconnected
+            _connectionInfo.value = null
+            _captivePortalDetected.value = false
             _proxyState.value = ProxyState()
         }
     }
@@ -278,7 +345,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _errorMessage.value = null
     }
 
-    fun connect(username: String? = null, password: String? = null) {
+    fun clearImportUrlError() {
+        _importUrlError.value = null
+    }
+
+    fun importProfileFromUrl(rawUrl: String, onDone: (Boolean) -> Unit = {}) {
+        if (_importFromUrlLoading.value) return
+        viewModelScope.launch {
+            _importFromUrlLoading.value = true
+            _importUrlError.value = null
+            try {
+                val res = withContext(Dispatchers.IO) { ProfileUrlFetcher.fetch(rawUrl) }
+                when (res) {
+                    is ProfileUrlFetcher.Result.Failure -> {
+                        _importUrlError.value = res.message
+                        onDone(false)
+                    }
+                    is ProfileUrlFetcher.Result.Success -> {
+                        val parsed = withContext(Dispatchers.IO) {
+                            com.eliyardo.omnia.profile.OvpnParser().parse(res.content, res.fileName)
+                        }
+                        if (parsed.errors.isNotEmpty() || parsed.profile == null) {
+                            _importUrlError.value = "Invalid profile: ${parsed.errors.joinToString(", ")}"
+                            onDone(false)
+                        } else {
+                            val p = parsed.profile
+                            _stagedImport.value = StagedProfileImport(
+                                uri = Uri.parse(rawUrl.trim()),
+                                fileName = res.fileName,
+                                rawContent = res.content,
+                                remoteHost = p.remoteHost,
+                                remotePort = p.remotePort,
+                                protocol = p.protocol,
+                                hasAuth = p.hasAuth,
+                                hasCa = p.hasCa,
+                                caFingerprint = p.caFingerprint,
+                                warnings = parsed.warnings
+                            )
+                            onDone(true)
+                        }
+                    }
+                }
+            } finally {
+                _importFromUrlLoading.value = false
+            }
+        }
+    }
+
+    fun consumeMinimize() {
+        _shouldMinimize.value = false
+    }
+
+    fun hasSavedCredentials(profileId: String): Boolean = credentialStore.hasAnySavedEntry(profileId)
+
+    fun clearSavedCredentials(profileId: String) {
+        if (lastConnectProfileId == profileId) {
+            clearCachedConnectCreds()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            credentialStore.clear(profileId)
+        }
+    }
+
+    fun connectByShortcut(profileId: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { profileManager.awaitLoaded() }
+            val target = profileManager.profiles.value.find { it.id == profileId }
+            if (target == null) {
+                _errorMessage.value = "Shortcut profile no longer exists"
+                return@launch
+            }
+            profileManager.setActiveProfile(profileId)
+            connect(fromShortcut = true)
+        }
+    }
+
+    fun connect(
+        username: String? = null,
+        password: String? = null,
+        privateKeyPassword: String? = null,
+        challengeResponse: String? = null,
+        dynamicChallengeCookie: String? = null,
+        fromShortcut: Boolean = false
+    ) {
         try {
             val profile = profileManager.activeProfile.value ?: run {
                 _errorMessage.value = "No profile selected"
@@ -290,17 +439,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
 
-            if (profile.hasAuth && username == null) {
-                if (profile.hasInlineCredentials) {
-                    connect(profile.inlineUsername, profile.inlinePassword)
-                    return
-                }
-                _showCredentialsDialog.value = true
-                return
-            }
-
             viewModelScope.launch {
-                // Perform profile decryption on IO dispatcher instead of blocking main UI thread
+                val saved = withContext(Dispatchers.IO) { credentialStore.load(profile.id) }
+                val resolvedUser = username ?: profile.inlineUsername?.takeIf { it.isNotBlank() } ?: saved?.username
+                val resolvedPass = password ?: profile.inlinePassword?.takeIf { it.isNotEmpty() } ?: saved?.password
+                val resolvedKeyPass = privateKeyPassword ?: saved?.privateKeyPassword?.takeIf { it.isNotEmpty() }
+
+                val needsUserPass = profile.hasAuth && (resolvedUser.isNullOrBlank() || resolvedPass.isNullOrEmpty())
+                val needsKeyPass = profile.requiresPrivateKeyPassphrase && resolvedKeyPass.isNullOrEmpty()
+                val needsStaticChallenge = !profile.staticChallenge.isNullOrBlank() && challengeResponse.isNullOrEmpty()
+
+                if (needsUserPass || needsKeyPass) {
+                    pendingShortcutConnect = fromShortcut
+                    _showCredentialsDialog.value = true
+                    return@launch
+                }
+                if (needsStaticChallenge) {
+                    pendingShortcutConnect = fromShortcut
+                    lastConnectProfileId = profile.id
+                    lastConnectUsername = resolvedUser
+                    lastConnectPassword = resolvedPass
+                    lastConnectKeyPassword = resolvedKeyPass
+                    _authChallenge.value = AuthChallengeRequest(
+                        type = "static_challenge",
+                        prompt = profile.staticChallenge ?: "Enter verification code",
+                        echo = profile.staticChallengeEcho,
+                        cookie = ""
+                    )
+                    return@launch
+                }
+
+                lastConnectProfileId = profile.id
+                lastConnectUsername = resolvedUser
+                lastConnectPassword = resolvedPass
+                lastConnectKeyPassword = resolvedKeyPass
+
                 val content = withContext(Dispatchers.IO) {
                     profileManager.getProfileContent(profile.id)
                 } ?: run {
@@ -312,6 +485,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (isTun) {
                     val prepareIntent = android.net.VpnService.prepare(getApplication())
                     if (prepareIntent != null) {
+                        pendingShortcutConnect = fromShortcut
+                        pendingConsentCreds = PendingConnectCreds(
+                            username = resolvedUser,
+                            password = resolvedPass,
+                            privateKeyPassword = resolvedKeyPass,
+                            challengeResponse = challengeResponse,
+                            dynamicChallengeCookie = dynamicChallengeCookie,
+                            fromShortcut = fromShortcut
+                        )
                         _vpnConsentIntent.value = prepareIntent
                         return@launch
                     }
@@ -322,11 +504,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     context = context,
                     profileId = profile.id,
                     profileContent = content,
-                    username = username,
-                    password = password
+                    username = resolvedUser,
+                    password = resolvedPass,
+                    privateKeyPassword = resolvedKeyPass,
+                    challengeResponse = challengeResponse,
+                    dynamicChallengeCookie = dynamicChallengeCookie
                 )
                 try {
                     context.startForegroundService(intent)
+                    TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "UI", "Connecting to ${profile.name}")
+                    if ((fromShortcut || pendingShortcutConnect) && settings.shortcutMinimize.first()) {
+                        _shouldMinimize.value = true
+                    }
+                    pendingShortcutConnect = false
                 } catch (e: Throwable) {
                     Log.e(TAG, "Failed to start foreground service", e)
                     _errorMessage.value = "Failed to start service: ${e.message}"
@@ -339,6 +529,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             saveCrashLog(t)
             _errorMessage.value = "Connect error: ${t.message}"
         }
+    }
+
+    fun resumePendingConsentConnect() {
+        val pending = pendingConsentCreds
+        pendingConsentCreds = null
+        if (pending != null) {
+            connect(
+                username = pending.username,
+                password = pending.password,
+                privateKeyPassword = pending.privateKeyPassword,
+                challengeResponse = pending.challengeResponse,
+                dynamicChallengeCookie = pending.dynamicChallengeCookie,
+                fromShortcut = pending.fromShortcut
+            )
+        } else {
+            connect()
+        }
+    }
+
+    fun clearPendingConsentConnect() {
+        pendingConsentCreds = null
+        pendingShortcutConnect = false
+    }
+
+    fun reconnect() {
+        val activeId = profileManager.activeProfile.value?.id
+        val sameProfile = activeId != null && activeId == lastConnectProfileId
+        connect(
+            username = if (sameProfile) lastConnectUsername else null,
+            password = if (sameProfile) lastConnectPassword else null,
+            privateKeyPassword = if (sameProfile) lastConnectKeyPassword else null
+        )
+    }
+
+    fun submitAuthChallenge(response: String, rememberKeyPassphrase: Boolean = false) {
+        val req = _authChallenge.value ?: return
+        _authChallenge.value = null
+        service?.tunnelEngine?.clearAuthChallenge()
+
+        val profile = profileManager.activeProfile.value ?: return
+        when (req.type) {
+            "private_key_password" -> {
+                if (rememberKeyPassphrase && response.isNotEmpty()) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        credentialStore.save(profile.id, privateKeyPassword = response)
+                    }
+                }
+                connect(
+                    username = lastConnectUsername,
+                    password = lastConnectPassword,
+                    privateKeyPassword = response,
+                    fromShortcut = pendingShortcutConnect
+                )
+            }
+            "static_challenge" -> {
+                connect(
+                    username = lastConnectUsername,
+                    password = lastConnectPassword,
+                    privateKeyPassword = lastConnectKeyPassword,
+                    challengeResponse = response,
+                    fromShortcut = pendingShortcutConnect
+                )
+            }
+            "dynamic_challenge" -> {
+                connect(
+                    username = lastConnectUsername,
+                    password = lastConnectPassword,
+                    privateKeyPassword = lastConnectKeyPassword,
+                    challengeResponse = response,
+                    dynamicChallengeCookie = req.cookie,
+                    fromShortcut = pendingShortcutConnect
+                )
+            }
+        }
+    }
+
+    fun dismissAuthChallenge() {
+        _authChallenge.value = null
+        service?.tunnelEngine?.clearAuthChallenge()
+        pendingShortcutConnect = false
     }
 
     private fun saveCrashLog(t: Throwable) {
@@ -359,16 +629,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun connectWithCredentials(username: String, password: String) {
+    fun connectWithCredentials(
+        username: String,
+        password: String,
+        privateKeyPassword: String = "",
+        remember: Boolean = false
+    ) {
         _showCredentialsDialog.value = false
-        connect(username, password)
+        val profile = profileManager.activeProfile.value
+        if (remember && profile != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                credentialStore.save(
+                    profileId = profile.id,
+                    username = username.takeIf { it.isNotBlank() },
+                    password = password.takeIf { it.isNotEmpty() },
+                    privateKeyPassword = privateKeyPassword.takeIf { it.isNotEmpty() }
+                )
+            }
+        }
+        connect(
+            username = username.takeIf { it.isNotBlank() },
+            password = password.takeIf { it.isNotEmpty() },
+            privateKeyPassword = privateKeyPassword.takeIf { it.isNotEmpty() },
+            fromShortcut = pendingShortcutConnect
+        )
     }
 
     fun dismissCredentialsDialog() {
         _showCredentialsDialog.value = false
+        pendingShortcutConnect = false
     }
 
     fun disconnect() {
+        pendingShortcutConnect = false
+        pendingConsentCreds = null
+        clearCachedConnectCreds()
         val context = getApplication<Application>()
         val intentSent = try {
             val intent = ProxyVpnService.createDisconnectIntent(context)
@@ -389,6 +684,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectProfile(profileId: String) {
+        if (lastConnectProfileId != profileId) {
+            clearCachedConnectCreds()
+            pendingConsentCreds = null
+        }
         profileManager.setActiveProfile(profileId)
     }
 
@@ -401,6 +700,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         username: String?,
         password: String?
     ) {
+        if (lastConnectProfileId == id) {
+            clearCachedConnectCreds()
+        }
         viewModelScope.launch {
             val success = profileManager.updateProfile(id, name, host, port, proto, username, password)
             if (!success) {
@@ -410,6 +712,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteProfile(profileId: String) {
+        if (lastConnectProfileId == profileId) {
+            clearCachedConnectCreds()
+            pendingConsentCreds = null
+        }
         viewModelScope.launch {
             profileManager.deleteProfile(profileId)
         }
@@ -424,7 +730,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 Log.d(TAG, "Error unbinding service", e)
             }
+            bound = false
         }
+        service = null
         super.onCleared()
     }
 }

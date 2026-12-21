@@ -15,6 +15,7 @@ import com.eliyardo.omnia.dns.DnsProtocol
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
@@ -54,6 +55,11 @@ class AppSettings(private val context: Context) {
 
         // UI & Tunnel Controls
         val CONFIRM_ON_DISCONNECT = booleanPreferencesKey("confirm_on_disconnect")
+        val CONFIRMATION_MODE = stringPreferencesKey("confirmation_mode") // "none", "disconnect", "reconnect", "all"
+        val BATTERY_SAVER = booleanPreferencesKey("battery_saver")
+        val CAPTIVE_PORTAL_DETECTION = booleanPreferencesKey("captive_portal_detection")
+        val SEAMLESS_TUNNEL = booleanPreferencesKey("seamless_tunnel")
+        val SHORTCUT_MINIMIZE = booleanPreferencesKey("shortcut_minimize")
         val BYPASS_LAN_TUN = booleanPreferencesKey("bypass_lan_tun")
 
         // Upstream HTTP Proxy
@@ -99,6 +105,11 @@ class AppSettings(private val context: Context) {
 
         const val SPLIT_TUNNEL_ALLOWLIST = "allowlist"
         const val SPLIT_TUNNEL_BYPASS = "bypass"
+
+        const val CONFIRM_NONE = "none"
+        const val CONFIRM_DISCONNECT = "disconnect"
+        const val CONFIRM_RECONNECT = "reconnect"
+        const val CONFIRM_ALL = "all"
         
         const val DEFAULT_SOCKS5_PORT = 10880
         const val DEFAULT_HTTP_PORT = 10890
@@ -178,6 +189,7 @@ class AppSettings(private val context: Context) {
         .map { it[PROXY_PASSWORD] ?: "" }
         .distinctUntilChanged()
         .map { raw -> com.eliyardo.omnia.security.KeystoreHelper.decryptWithResult(raw) }
+        .flowOn(kotlinx.coroutines.Dispatchers.IO)
     val proxyPassword: Flow<String> = proxyPasswordResult.map { res ->
         if (res is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success) res.decryptedText else ""
     }
@@ -204,7 +216,18 @@ class AppSettings(private val context: Context) {
     val connectionTimeout: Flow<Int> = context.dataStore.data.map { it[CONNECTION_TIMEOUT] ?: TIMEOUT_1M }
     val securityLevel: Flow<String> = context.dataStore.data.map { it[SECURITY_LEVEL] ?: SECURITY_LEVEL_PREFERRED }
     val enforceTls13: Flow<Boolean> = context.dataStore.data.map { it[ENFORCE_TLS_1_3] ?: false }
-    val confirmOnDisconnect: Flow<Boolean> = context.dataStore.data.map { it[CONFIRM_ON_DISCONNECT] ?: false }
+    val confirmOnDisconnect: Flow<Boolean> = context.dataStore.data.map {
+        val mode = it[CONFIRMATION_MODE]
+        if (mode != null) mode == CONFIRM_DISCONNECT || mode == CONFIRM_ALL
+        else it[CONFIRM_ON_DISCONNECT] ?: false
+    }
+    val confirmationMode: Flow<String> = context.dataStore.data.map {
+        it[CONFIRMATION_MODE] ?: if (it[CONFIRM_ON_DISCONNECT] == true) CONFIRM_DISCONNECT else CONFIRM_NONE
+    }
+    val batterySaver: Flow<Boolean> = context.dataStore.data.map { it[BATTERY_SAVER] ?: false }
+    val captivePortalDetection: Flow<Boolean> = context.dataStore.data.map { it[CAPTIVE_PORTAL_DETECTION] ?: true }
+    val seamlessTunnel: Flow<Boolean> = context.dataStore.data.map { it[SEAMLESS_TUNNEL] ?: true }
+    val shortcutMinimize: Flow<Boolean> = context.dataStore.data.map { it[SHORTCUT_MINIMIZE] ?: true }
     val bypassLanTun: Flow<Boolean> = context.dataStore.data.map { it[BYPASS_LAN_TUN] ?: true }
 
     val upstreamProxyEnabled: Flow<Boolean> = context.dataStore.data.map { it[UPSTREAM_PROXY_ENABLED] ?: false }
@@ -215,6 +238,7 @@ class AppSettings(private val context: Context) {
         .map { it[UPSTREAM_PROXY_PASSWORD] ?: "" }
         .distinctUntilChanged()
         .map { raw -> com.eliyardo.omnia.security.KeystoreHelper.decryptWithResult(raw) }
+        .flowOn(kotlinx.coroutines.Dispatchers.IO)
     val upstreamProxyPassword: Flow<String> = upstreamProxyPasswordResult.map { res ->
         if (res is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success) res.decryptedText else ""
     }
@@ -370,7 +394,33 @@ class AppSettings(private val context: Context) {
     }
 
     suspend fun setConfirmOnDisconnect(confirm: Boolean) {
-        context.dataStore.edit { it[CONFIRM_ON_DISCONNECT] = confirm }
+        context.dataStore.edit {
+            it[CONFIRM_ON_DISCONNECT] = confirm
+            it[CONFIRMATION_MODE] = if (confirm) CONFIRM_DISCONNECT else CONFIRM_NONE
+        }
+    }
+
+    suspend fun setConfirmationMode(mode: String) {
+        context.dataStore.edit {
+            it[CONFIRMATION_MODE] = mode
+            it[CONFIRM_ON_DISCONNECT] = (mode == CONFIRM_DISCONNECT || mode == CONFIRM_ALL)
+        }
+    }
+
+    suspend fun setBatterySaver(enabled: Boolean) {
+        context.dataStore.edit { it[BATTERY_SAVER] = enabled }
+    }
+
+    suspend fun setCaptivePortalDetection(enabled: Boolean) {
+        context.dataStore.edit { it[CAPTIVE_PORTAL_DETECTION] = enabled }
+    }
+
+    suspend fun setSeamlessTunnel(enabled: Boolean) {
+        context.dataStore.edit { it[SEAMLESS_TUNNEL] = enabled }
+    }
+
+    suspend fun setShortcutMinimize(enabled: Boolean) {
+        context.dataStore.edit { it[SHORTCUT_MINIMIZE] = enabled }
     }
 
     suspend fun setBypassLanTun(bypass: Boolean) {

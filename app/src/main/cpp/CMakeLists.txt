@@ -21,10 +21,11 @@ add_definitions(
     -DOPENVPN_ALLOW_INSECURE_CERTPROFILE
 )
 
-# OpenSSL KDAB prebuilts
+# OpenSSL 3.5 LTS static archives (built from official source, SHA-256 pinned)
 set(OPENSSL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/android_openssl/ssl_3)
 set(OPENSSL_INCLUDE_DIR ${OPENSSL_ROOT}/include)
 set(OPENSSL_LIB_DIR ${OPENSSL_ROOT}/${ANDROID_ABI})
+set(OPENSSL_ABI_CONFIG_INCLUDE_DIR ${OPENSSL_LIB_DIR}/config_include)
 
 # ============================================================
 # lwIP Configuration
@@ -103,6 +104,7 @@ target_include_directories(omnia PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/asio/asio/include
     ${LZ4_DIR}/lib
     ${FMT_DIR}/include
+    ${OPENSSL_ABI_CONFIG_INCLUDE_DIR}
     ${OPENSSL_INCLUDE_DIR}
 )
 
@@ -115,6 +117,9 @@ target_link_libraries(omnia
     ${log-lib}
     ${z-lib}
 )
+
+# Align ELF LOAD segments to 16 KB for Android 15+ 16 KB page-size devices
+target_link_options(omnia PRIVATE "-Wl,-z,max-page-size=16384")
 
 # Suppress third-party warnings
 set_source_files_properties(${LWIP_SOURCES} ${LZ4_SOURCES} ${FMT_SOURCES} ${OPENVPN3_SOURCES} PROPERTIES COMPILE_FLAGS "-w")

@@ -46,8 +46,10 @@ fun ProfilesManagerDialog(
     activeProfileId: String?,
     onSelect: (String) -> Unit,
     onEdit: (OvpnProfile) -> Unit,
+    onPinShortcut: (OvpnProfile) -> Unit,
     onDelete: (String) -> Unit,
     onImport: () -> Unit,
+    onImportUrl: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var profileToDelete by remember { mutableStateOf<OvpnProfile?>(null) }
@@ -214,6 +216,17 @@ fun ProfilesManagerDialog(
 
                                     if (!profile.isCorrupted) {
                                         IconButton(
+                                            onClick = { onPinShortcut(profile) },
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.PushPin,
+                                                contentDescription = "Pin Home Shortcut",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        IconButton(
                                             onClick = { onEdit(profile) },
                                             modifier = Modifier.size(36.dp)
                                         ) {
@@ -247,15 +260,30 @@ fun ProfilesManagerDialog(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                OutlinedButton(
-                    onClick = onImport,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Import New .ovpn File")
+                    OutlinedButton(
+                        onClick = onImport,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(".ovpn File", style = MaterialTheme.typography.labelMedium)
+                    }
+                    OutlinedButton(
+                        onClick = onImportUrl,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("From URL", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
         },
@@ -268,45 +296,222 @@ fun ProfilesManagerDialog(
 }
 
 @Composable
-fun CredentialsDialog(onConfirm: (String, String) -> Unit, onDismiss: () -> Unit) {
-    var username by remember { mutableStateOf("") }
+fun CredentialsDialog(
+    requireUserPass: Boolean = true,
+    requireKeyPassphrase: Boolean = false,
+    initialUsername: String = "",
+    onConfirm: (username: String, password: String, keyPassphrase: String, remember: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var username by remember { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
+    var keyPassphrase by remember { mutableStateOf("") }
+    var rememberCredentials by remember { mutableStateOf(false) }
+
+    val canSubmit = (!requireUserPass || (username.isNotBlank() && password.isNotEmpty())) &&
+        (!requireKeyPassphrase || keyPassphrase.isNotEmpty())
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("OpenVPN Credentials", fontWeight = FontWeight.Bold) },
+        title = { Text("Authentication Required", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "This profile requires server authentication.",
+                    text = if (requireKeyPassphrase && !requireUserPass) {
+                        "Enter the passphrase to unlock this profile's encrypted private key."
+                    } else {
+                        "This profile requires authentication to connect."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("Username") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("Password") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (requireUserPass) {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("Username") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (requireKeyPassphrase) {
+                    OutlinedTextField(
+                        value = keyPassphrase,
+                        onValueChange = { keyPassphrase = it },
+                        label = { Text("Private Key Passphrase") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { rememberCredentials = !rememberCredentials }
+                ) {
+                    Checkbox(
+                        checked = rememberCredentials,
+                        onCheckedChange = { rememberCredentials = it }
+                    )
+                    Text(
+                        text = "Remember credentials (Keystore encrypted)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(username, password) },
-                enabled = username.isNotBlank()
+                onClick = { onConfirm(username, password, keyPassphrase, rememberCredentials) },
+                enabled = canSubmit
             ) { Text("Connect") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+fun AuthChallengeDialog(
+    request: com.eliyardo.omnia.tunnel.AuthChallengeRequest,
+    onSubmit: (response: String, remember: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var answer by remember(request) { mutableStateOf("") }
+    var rememberKey by remember(request) { mutableStateOf(false) }
+    val isKeyPass = request.type == "private_key_password"
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = when (request.type) {
+                    "private_key_password" -> "Private Key Passphrase"
+                    "dynamic_challenge" -> "Verification Code (MFA)"
+                    else -> "One-Time Challenge"
+                },
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = request.prompt.ifBlank { "Enter verification code" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = answer,
+                    onValueChange = { answer = it },
+                    label = { Text(if (isKeyPass) "Passphrase" else "Response / Code") },
+                    singleLine = true,
+                    visualTransformation = if (request.echo && !isKeyPass) {
+                        androidx.compose.ui.text.input.VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = if (request.echo && !isKeyPass) {
+                        KeyboardOptions(autoCorrectEnabled = false)
+                    } else {
+                        KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (isKeyPass) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { rememberKey = !rememberKey }
+                    ) {
+                        Checkbox(
+                            checked = rememberKey,
+                            onCheckedChange = { rememberKey = it }
+                        )
+                        Text(
+                            text = "Remember passphrase (Keystore encrypted)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmit(answer, rememberKey) },
+                enabled = answer.isNotEmpty()
+            ) { Text("Submit") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+fun ImportUrlDialog(
+    isLoading: Boolean,
+    errorMessage: String? = null,
+    onClearError: () -> Unit = {},
+    onFetch: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var urlText by remember { mutableStateOf("") }
+    val validHttps = remember(urlText) {
+        com.eliyardo.omnia.profile.ProfileUrlFetcher.validateHttpsUrl(urlText) != null
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isLoading) onDismiss() },
+        title = { Text("Import Profile from URL", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Enter an HTTPS URL pointing to a .ovpn profile (max 1 MB). You will review endpoint & CA fingerprint before saving.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = urlText,
+                    onValueChange = { urlText = it; onClearError() },
+                    label = { Text("HTTPS URL") },
+                    placeholder = { Text("https://example.com/client.ovpn") },
+                    singleLine = true,
+                    enabled = !isLoading,
+                    isError = !errorMessage.isNullOrBlank(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                if (isLoading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onFetch(urlText.trim()) },
+                enabled = validHttps && !isLoading
+            ) { Text("Download") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isLoading) { Text("Cancel") }
         }
     )
 }
@@ -343,17 +548,19 @@ fun ImportResultDialog(result: ProfileValidationResult, onDismiss: () -> Unit) {
 @Composable
 fun EditProfileDialog(
     profile: OvpnProfile,
+    hasSavedCredentials: Boolean = false,
+    onClearSavedCredentials: () -> Unit = {},
     onSave: (id: String, name: String, host: String, port: Int, proto: String, username: String?, password: String?) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var name by remember { mutableStateOf(profile.name) }
-    var host by remember { mutableStateOf(profile.remoteHost) }
-    var portText by remember { mutableStateOf(profile.remotePort.toString()) }
-    var proto by remember { mutableStateOf(if (profile.protocol.lowercase().startsWith("tcp")) "tcp" else "udp") }
-    var username by remember { mutableStateOf(profile.inlineUsername ?: "") }
-    var password by remember { mutableStateOf(profile.inlinePassword ?: "") }
-    var showPassword by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var name by remember(profile.id) { mutableStateOf(profile.name) }
+    var host by remember(profile.id) { mutableStateOf(profile.remoteHost) }
+    var portText by remember(profile.id) { mutableStateOf(profile.remotePort.toString()) }
+    var proto by remember(profile.id) { mutableStateOf(if (profile.protocol.lowercase().startsWith("tcp")) "tcp" else "udp") }
+    var username by remember(profile.id) { mutableStateOf(profile.inlineUsername ?: "") }
+    var password by remember(profile.id) { mutableStateOf(profile.inlinePassword ?: "") }
+    var showPassword by remember(profile.id) { mutableStateOf(false) }
+    var errorText by remember(profile.id) { mutableStateOf<String?>(null) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -677,6 +884,7 @@ fun EditProfileDialog(
                                 },
                                 singleLine = true,
                                 visualTransformation = if (showPassword) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                                 trailingIcon = {
                                     IconButton(onClick = { showPassword = !showPassword }) {
                                         Icon(
@@ -701,6 +909,18 @@ fun EditProfileDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 11.sp
                             )
+                            if (hasSavedCredentials) {
+                                TextButton(
+                                    onClick = onClearSavedCredentials,
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = "Forget saved Keystore credentials",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -736,14 +956,18 @@ fun EditProfileDialog(
                                 return@Button
                             }
                             val finalName = name.ifBlank { profile.name }
+                            val trimmedUser = username.trim()
+                            val hadExternalAuth = profile.hasAuth && !profile.hasInlineCredentials
+                            val userArg = if (hadExternalAuth && trimmedUser.isEmpty() && password.isEmpty()) null else trimmedUser
+                            val passArg = if (hadExternalAuth && trimmedUser.isEmpty() && password.isEmpty()) null else password
                             onSave(
                                 profile.id,
                                 finalName.trim(),
                                 host.trim(),
                                 port,
                                 proto,
-                                username.trim().ifEmpty { null },
-                                password.ifEmpty { null }
+                                userArg,
+                                passArg
                             )
                         },
                         modifier = Modifier

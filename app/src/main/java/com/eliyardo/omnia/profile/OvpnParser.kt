@@ -54,6 +54,9 @@ class OvpnParser {
         var hasKey = false
         var hasTlsAuth = false
         var hasTlsCrypt = false
+        var requiresKeyPassphrase = false
+        var staticChallenge: String? = null
+        var staticChallengeEcho = false
         var hasRemoteCertTls = false
         var hasVerifyX509Name = false
         var inInlineBlock = false
@@ -118,6 +121,13 @@ class OvpnParser {
                     inlineAuthLines.add(trimmed)
                 } else if (currentInlineTag == "ca" && trimmed.isNotEmpty()) {
                     caContentBuilder.append(trimmed).append("\n")
+                } else if (currentInlineTag == "key" &&
+                    !trimmed.startsWith("#") &&
+                    !trimmed.startsWith(";") &&
+                    (trimmed.contains("-----BEGIN ENCRYPTED", ignoreCase = true) ||
+                        trimmed.contains("Proc-Type: 4,ENCRYPTED", ignoreCase = true))
+                ) {
+                    requiresKeyPassphrase = true
                 }
                 continue
             }
@@ -153,6 +163,20 @@ class OvpnParser {
                     hasAuth = true
                     if (parts.size >= 2) {
                         warnings.add("Referenced auth file '${parts[1]}' - credentials will be prompted if not inline")
+                    }
+                }
+                "static-challenge" -> {
+                    val rest = trimmed.removePrefix(parts[0]).trim()
+                    if (rest.isNotEmpty()) {
+                        val lastToken = rest.substringAfterLast(' ', "")
+                        val echoFlag = lastToken == "1"
+                        val rawPrompt = if (rest.endsWith(" 0") || rest.endsWith(" 1")) {
+                            rest.dropLast(2).trim()
+                        } else {
+                            rest
+                        }.trim('"')
+                        staticChallenge = rawPrompt.ifEmpty { "Enter one-time verification code" }
+                        staticChallengeEcho = echoFlag
                     }
                 }
                 "ca" -> {
@@ -264,6 +288,9 @@ class OvpnParser {
                 hasKey = hasKey,
                 hasTlsAuth = hasTlsAuth,
                 hasTlsCrypt = hasTlsCrypt,
+                requiresPrivateKeyPassphrase = requiresKeyPassphrase,
+                staticChallenge = staticChallenge,
+                staticChallengeEcho = staticChallengeEcho,
                 caFingerprint = caFingerprint,
                 warnings = warnings,
                 errors = errors

@@ -24,6 +24,9 @@ object ConnectionSessionHolder {
         val profileContent: String? = null,
         val username: String? = null,
         val password: String? = null,
+        val privateKeyPassword: String? = null,
+        val challengeResponse: String? = null,
+        val dynamicChallengeCookie: String? = null,
         val timestamp: Long = System.currentTimeMillis()
     )
 
@@ -33,14 +36,28 @@ object ConnectionSessionHolder {
         profileId: String,
         profileContent: String? = null,
         username: String? = null,
-        password: String? = null
+        password: String? = null,
+        privateKeyPassword: String? = null,
+        challengeResponse: String? = null,
+        dynamicChallengeCookie: String? = null
     ) {
-        val session = Session(profileId, profileContent, username, password)
+        val session = Session(
+            profileId = profileId,
+            profileContent = profileContent,
+            username = username,
+            password = password,
+            privateKeyPassword = privateKeyPassword,
+            challengeResponse = challengeResponse,
+            dynamicChallengeCookie = dynamicChallengeCookie
+        )
         sessionRef.set(session)
-        // Automatic cleanup after TTL in case session is never consumed (e.g. process death or user abort)
+        // Automatic cleanup after TTL using WeakReference so consumed secrets are not pinned on the heap
+        val weakSession = java.lang.ref.WeakReference(session)
         cleanupScope.launch {
             delay(SESSION_TTL_MS + 1000L)
-            sessionRef.compareAndSet(session, null)
+            weakSession.get()?.let { expired ->
+                sessionRef.compareAndSet(expired, null)
+            }
         }
     }
 

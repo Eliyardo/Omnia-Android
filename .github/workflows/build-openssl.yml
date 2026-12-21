@@ -1,0 +1,101 @@
+name: Build OpenSSL 3.5 LTS (Android)
+
+on:
+  workflow_dispatch:
+    inputs:
+      openssl_version:
+        description: "Official OpenSSL 3.5.x LTS tag version (e.g. 3.5.10)"
+        required: true
+        default: "3.5.10"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-openssl:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate OpenSSL version input
+        env:
+          OPENSSL_VER: ${{ inputs.openssl_version }}
+        run: |
+          if [[ ! "$OPENSSL_VER" =~ ^3\.5\.[0-9]+$ ]]; then
+            echo "Only official 3.5.x LTS versions are allowed (got: $OPENSSL_VER)"
+            exit 1
+          fi
+
+      - name: Install Android NDK r27c
+        run: |
+          sudo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+
+      - name: Download and verify official OpenSSL source
+        env:
+          OPENSSL_VER: ${{ inputs.openssl_version }}
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}"
+          curl -fSL -o "openssl-${OPENSSL_VER}.tar.gz" "${BASE}/openssl-${OPENSSL_VER}.tar.gz"
+          curl -fSL -o "openssl-${OPENSSL_VER}.tar.gz.sha256" "${BASE}/openssl-${OPENSSL_VER}.tar.gz.sha256"
+          EXPECTED="$(awk '{print $1}' "openssl-${OPENSSL_VER}.tar.gz.sha256")"
+          ACTUAL="$(sha256sum "openssl-${OPENSSL_VER}.tar.gz" | awk '{print $1}')"
+          if [[ "$EXPECTED" != "$ACTUAL" ]]; then
+            echo "SHA-256 mismatch! expected=$EXPECTED actual=$ACTUAL"
+            exit 1
+          fi
+          tar -xzf "openssl-${OPENSSL_VER}.tar.gz"
+
+      - name: Build static OpenSSL archives for Android ABIs
+        env:
+          OPENSSL_VER: ${{ inputs.openssl_version }}
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          export PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          OUT_ROOT="$PWD/dist/app/src/main/cpp/android_openssl/ssl_3"
+          SRC_DIR="$PWD/openssl-${OPENSSL_VER}"
+          API=29
+
+          build_abi() {
+            local ABI="$1"
+            local TARGET="$2"
+            local BDIR="$PWD/build-${ABI}"
+            mkdir -p "$BDIR" "$OUT_ROOT/$ABI"
+            pushd "$BDIR" >/dev/null
+            "$SRC_DIR/Configure" "$TARGET" -D__ANDROID_API__="$API" \
+              no-shared no-tests no-ui-console no-comp \
+              --prefix="$BDIR/install"
+            make -j"$(nproc)" build_libs
+            cp libcrypto.a libssl.a "$OUT_ROOT/$ABI/"
+            mkdir -p "$OUT_ROOT/$ABI/config_include/openssl"
+            cp -f "$BDIR/include/openssl/configuration.h" "$OUT_ROOT/$ABI/config_include/openssl/configuration.h"
+            popd >/dev/null
+          }
+
+          build_abi "arm64-v8a" "android-arm64"
+          build_abi "armeabi-v7a" "android-arm"
+          build_abi "x86_64" "android-x86_64"
+
+          rm -rf "$OUT_ROOT/include"
+          mkdir -p "$OUT_ROOT/include/openssl"
+          cp -f "$SRC_DIR/include/openssl/"*.h "$OUT_ROOT/include/openssl/"
+          cp -f "$PWD/build-arm64-v8a/include/openssl/"*.h "$OUT_ROOT/include/openssl/"
+          rm -f "$OUT_ROOT/include/openssl/configuration.h"
+
+          pushd "$PWD/dist" >/dev/null
+          sha256sum \
+            app/src/main/cpp/android_openssl/ssl_3/arm64-v8a/libcrypto.a \
+            app/src/main/cpp/android_openssl/ssl_3/arm64-v8a/libssl.a \
+            app/src/main/cpp/android_openssl/ssl_3/armeabi-v7a/libcrypto.a \
+            app/src/main/cpp/android_openssl/ssl_3/armeabi-v7a/libssl.a \
+            app/src/main/cpp/android_openssl/ssl_3/x86_64/libcrypto.a \
+            app/src/main/cpp/android_openssl/ssl_3/x86_64/libssl.a \
+            > app/src/main/cpp/OPENSSL_CHECKSUMS.sha256
+          popd >/dev/null
+
+      - name: Upload OpenSSL Android prebuilts artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openssl-${{ inputs.openssl_version }}-android-static
+          path: dist/app/src/main/cpp/
+          retention-days: 14

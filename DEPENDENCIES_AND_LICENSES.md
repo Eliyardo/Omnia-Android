@@ -13,7 +13,7 @@ This document lists all direct and transitive third-party libraries, native comp
 | **Asio C++ Library** | 1.28.0 | Cross-platform C++ library for network and low-level I/O programming | BSL-1.0 (Boost Software License) | [think-async.com/Asio](https://think-async.com/Asio) |
 | **{fmt} Library** | 10.1.0 | Fast and safe formatting library for C++ | MIT License | [github.com/fmtlib/fmt](https://github.com/fmtlib/fmt) |
 | **LZ4** | 1.9.4 | Fast lossless compression algorithm used in OpenVPN data channel | BSD-2-Clause | [github.com/lz4/lz4](https://github.com/lz4/lz4) |
-| **OpenSSL** | 3.1.8 (KDAB) | Cryptographic primitives, TLS handshake, certificate verification | Apache-2.0 | [github.com/KDAB/android_openssl](https://github.com/KDAB/android_openssl) |
+| **OpenSSL** | 3.5.10 LTS | Cryptographic primitives, TLS handshake, certificate verification | Apache-2.0 | [github.com/openssl/openssl](https://github.com/openssl/openssl) (releases/tag/openssl-3.5.10) |
 | **Android NDK** | r27c (27.2.12479018) | C/C++ cross-compilation toolchain for Android ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`) | Apache-2.0 / BSD / MIT | [developer.android.com/ndk](https://developer.android.com/ndk) |
 
 ### License Compliance Notes
@@ -24,7 +24,7 @@ This document lists all direct and transitive third-party libraries, native comp
 - **Asio**: Distributed under the Boost Software License, Version 1.0. Copyright (c) 2003-2023 Christopher M. Kohlhoff.
 - **{fmt}**: Distributed under the MIT license. Copyright (c) 2012 - present, Victor Zverovich and {fmt} contributors.
 - **LZ4**: Library (`lib/`) licensed under the BSD 2-Clause License. Copyright (c) 2011-2020, Yann Collet.
-- **OpenSSL & KDAB**: Licensed under the Apache License 2.0. Copyright (c) 1998-2023 The OpenSSL Project Authors. Copyright (c) 2013-2023 Klarälvdalens Datakonsult AB (KDAB). All 6 static prebuilt archives (`libcrypto.a`, `libssl.a` for `arm64-v8a`, `armeabi-v7a`, `x86_64`) are cryptographically pinned with SHA-256 digests in `app/src/main/cpp/OPENSSL_CHECKSUMS.sha256` and automatically verified in CI. Note: OpenSSL 3.1.x reached EOL on 2025-03-14; upgrading to OpenSSL 3.5 LTS (supported through 2030-04-08) is recommended for future releases.
+- **OpenSSL**: Licensed under the Apache License 2.0. Copyright (c) 1998-2026 The OpenSSL Project Authors. All 6 static archives (`libcrypto.a`, `libssl.a` for `arm64-v8a`, `armeabi-v7a`, `x86_64`) are built directly from official OpenSSL 3.5.10 LTS source (`openssl-3.5.10.tar.gz`, SHA-256 `809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03`, supported through 2030-04-08) using Android NDK r27c (`API 29`, `no-shared no-tests no-ui-console no-comp`), with unmodified per-ABI `configuration.h` headers under `<abi>/config_include/openssl/`. Archives are cryptographically pinned with SHA-256 digests in `app/src/main/cpp/OPENSSL_CHECKSUMS.sha256` and automatically verified in CI. Future updates can be rebuilt via `.github/workflows/build-openssl.yml`.
 
 ---
 

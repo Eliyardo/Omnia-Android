@@ -71,7 +71,13 @@ bool LwipTunnel::init(int fd) {
 
     /* Make tun fd non-blocking for poll-based event loop */
     int flags = fcntl(tunFd, F_GETFL, 0);
-    fcntl(tunFd, F_SETFL, flags | O_NONBLOCK);
+    if (flags >= 0) {
+        if (fcntl(tunFd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            LOGW("Failed to set O_NONBLOCK on tun fd: %s", strerror(errno));
+        }
+    } else {
+        LOGW("fcntl(F_GETFL) failed on tun fd: %s", strerror(errno));
+    }
 
     /* Initialize lwIP stack once per process */
     static std::once_flag s_lwipInitOnce;
@@ -90,10 +96,16 @@ void LwipTunnel::configure(const std::string& localIp, int prefixLen,
     std::lock_guard<std::recursive_mutex> lock(lwipMutex);
     if (!initialized) return;
 
-    ip4_addr_t ip, mask, gw;
+    ip4_addr_t ip = {0}, mask = {0}, gw = {0};
 
-    ip4addr_aton(localIp.c_str(), &ip);
-    ip4addr_aton(gateway.c_str(), &gw);
+    if (ip4addr_aton(localIp.c_str(), &ip) != 1) {
+        LOGW("configure: invalid local IPv4 '%s', falling back to 10.8.0.2", localIp.c_str());
+        ip4addr_aton("10.8.0.2", &ip);
+    }
+    if (ip4addr_aton(gateway.c_str(), &gw) != 1) {
+        LOGW("configure: invalid gateway IPv4 '%s', falling back to 10.8.0.1", gateway.c_str());
+        ip4addr_aton("10.8.0.1", &gw);
+    }
 
     /* Calculate netmask from prefix length */
     uint32_t maskVal = (prefixLen <= 0 || prefixLen > 32) ? 0 : (~0U << (32 - prefixLen));
@@ -116,16 +128,22 @@ void LwipTunnel::configure(const std::string& localIp, int prefixLen,
         netif_set_link_up(&tunNetif);
     }
 
-    /* Configure DNS servers */
+    /* Configure DNS servers (skip IPv6/malformed addresses when LWIP_IPV6=0) */
     if (!dns1.empty()) {
-        ip_addr_t dnsAddr;
-        ipaddr_aton(dns1.c_str(), &dnsAddr);
-        dns_setserver(0, &dnsAddr);
+        ip_addr_t dnsAddr = {0};
+        if (ipaddr_aton(dns1.c_str(), &dnsAddr) == 1) {
+            dns_setserver(0, &dnsAddr);
+        } else {
+            LOGW("configure: ignoring invalid/unsupported DNS1 '%s'", dns1.c_str());
+        }
     }
     if (!dns2.empty()) {
-        ip_addr_t dnsAddr;
-        ipaddr_aton(dns2.c_str(), &dnsAddr);
-        dns_setserver(1, &dnsAddr);
+        ip_addr_t dnsAddr = {0};
+        if (ipaddr_aton(dns2.c_str(), &dnsAddr) == 1) {
+            dns_setserver(1, &dnsAddr);
+        } else {
+            LOGW("configure: ignoring invalid/unsupported DNS2 '%s'", dns2.c_str());
+        }
     }
 
     LOGI("lwIP configured: IP=%s/%d GW=%s MTU=%u DNS=%s,%s",
@@ -291,14 +309,29 @@ int LwipTunnel::sendTcpData(int connId, const uint8_t* data, int length) {
 
     struct tcp_pcb* pcb = static_cast<struct tcp_pcb*>(conn->tcp_pcb);
 
+    static constexpr size_t kMaxSendBufferBytes = 1048576;
+
+    /* Preserve stream order: if data is already buffered, append rather than sending ahead */
+    {
+        std::lock_guard<std::mutex> slock(conn->sendMutex);
+        if (!conn->sendBuffer.empty()) {
+            if (static_cast<size_t>(length) > kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes)) {
+                LOGE("Send buffer overflow (>1MB) for connId=%d", connId);
+                return -1;
+            }
+            conn->sendBuffer.insert(conn->sendBuffer.end(), data, data + length);
+            return length;
+        }
+    }
+
     /* Check available send buffer */
     u16_t available = tcp_sndbuf(pcb);
     int toSend = (length < available) ? length : available;
 
     if (toSend <= 0) {
         /* Buffer full, queue for later */
-        std::lock_guard<std::mutex> lock(conn->sendMutex);
-        if (conn->sendBuffer.size() > 1048576) {
+        std::lock_guard<std::mutex> slock(conn->sendMutex);
+        if (static_cast<size_t>(length) > kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes)) {
             LOGE("Send buffer overflow (>1MB) for connId=%d", connId);
             return -1;
         }
@@ -316,8 +349,9 @@ int LwipTunnel::sendTcpData(int connId, const uint8_t* data, int length) {
 
     /* Buffer remaining if any */
     if (toSend < length) {
-        std::lock_guard<std::mutex> lock(conn->sendMutex);
-        if (conn->sendBuffer.size() > 1048576) {
+        std::lock_guard<std::mutex> slock(conn->sendMutex);
+        size_t rem = static_cast<size_t>(length - toSend);
+        if (rem > kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes)) {
             LOGE("Send buffer overflow (>1MB) for connId=%d", connId);
             return -1;
         }
@@ -328,12 +362,13 @@ int LwipTunnel::sendTcpData(int connId, const uint8_t* data, int length) {
 }
 
 void LwipTunnel::acknowledgeTcpData(int connId, int length) {
+    if (length <= 0 || length > 65535) return;
     std::lock_guard<std::recursive_mutex> lock(lwipMutex);
     auto conn = engine->getConnection(connId);
     if (!conn || !conn->tcp_pcb || conn->closing.load()) return;
 
     struct tcp_pcb* pcb = static_cast<struct tcp_pcb*>(conn->tcp_pcb);
-    tcp_recved(pcb, (u16_t)length);
+    tcp_recved(pcb, static_cast<u16_t>(length));
 }
 
 void LwipTunnel::closeTcp(int connId) {
@@ -356,6 +391,7 @@ void LwipTunnel::closeTcp(int connId) {
 
     err_t err = tcp_close(pcb);
     if (err != ERR_OK) {
+        conn->tcpAborted.store(true);
         tcp_abort(pcb);
     }
     unregisterCallbackCtx(connId);
@@ -394,7 +430,7 @@ int LwipTunnel::openUdp(int connId) {
 
 int LwipTunnel::sendUdpData(int connId, const std::string& host, int port, const uint8_t* data, int length) {
     std::lock_guard<std::recursive_mutex> lock(lwipMutex);
-    if (!initialized || length < 0) return -1;
+    if (!initialized || length < 0 || length > 65507 || port <= 0 || port > 65535) return -1;
 
     auto conn = engine->getConnection(connId);
     if (!conn || !conn->udp_pcb || conn->closing.load()) return -1;
@@ -455,25 +491,19 @@ struct DnsWaitContext {
 };
 
 std::string LwipTunnel::resolveHost(const std::string& hostname) {
-    if (!initialized || hostname.empty()) return "";
+    if (hostname.empty()) return "";
 
     ip_addr_t addr;
-    /* Try synchronous resolution (cached) */
-    {
-        std::lock_guard<std::recursive_mutex> lock(lwipMutex);
-        err_t err = dns_gethostbyname(hostname.c_str(), &addr, nullptr, nullptr);
-        if (err == ERR_OK) {
-            char buf[64];
-            ipaddr_ntoa_r(&addr, buf, sizeof(buf));
-            return std::string(buf);
-        }
-    }
-
     auto sharedCtx = std::make_shared<DnsWaitContext>();
     auto* rawCtxPtr = new std::shared_ptr<DnsWaitContext>(sharedCtx);
 
     {
         std::lock_guard<std::recursive_mutex> lock(lwipMutex);
+        if (!initialized) {
+            delete rawCtxPtr;
+            return "";
+        }
+        // Single dns_gethostbyname call avoids emitting a duplicate query on cache miss
         err_t err = dns_gethostbyname(hostname.c_str(), &addr, [](const char* name, const ip_addr_t* ipaddr, void* arg) {
             auto* pShared = static_cast<std::shared_ptr<DnsWaitContext>*>(arg);
             if (pShared && *pShared) {
@@ -614,12 +644,16 @@ err_t LwipTunnel::tcpRecvCb(void* arg, struct tcp_pcb* tpcb, struct pbuf* p, err
     if (!p) {
         /* Connection closed by remote */
         LOGD("TCP connection closed by remote (connId=%d)", connId);
+        bool aborted = false;
         if (tpcb) {
             tcp_arg(tpcb, nullptr);
             tcp_recv(tpcb, nullptr);
             tcp_err(tpcb, nullptr);
             tcp_sent(tpcb, nullptr);
-            tcp_close(tpcb);
+            if (tcp_close(tpcb) != ERR_OK) {
+                tcp_abort(tpcb);
+                aborted = true;
+            }
         }
         if (self->engine) {
             auto conn = self->engine->getConnection(connId);
@@ -629,7 +663,7 @@ err_t LwipTunnel::tcpRecvCb(void* arg, struct tcp_pcb* tpcb, struct pbuf* p, err
             self->engine->onLwipConnectionClosed(connId, "Remote closed");
         }
         self->unregisterCallbackCtx(connId);
-        return ERR_OK;
+        return aborted ? ERR_ABRT : ERR_OK;
     }
 
     if (err != ERR_OK) {
@@ -648,8 +682,13 @@ err_t LwipTunnel::tcpRecvCb(void* arg, struct tcp_pcb* tpcb, struct pbuf* p, err
      * after the Kotlin proxy client consumes and flushes the data. */
     pbuf_free(p);
 
+    /* Hold shared_ptr so we can check tcpAborted even if onLwipDataReceived calls closeTcp()->tcp_abort() */
+    std::shared_ptr<TunnelConnection> conn = self->engine ? self->engine->getConnection(connId) : nullptr;
     if (self->engine) {
         self->engine->onLwipDataReceived(connId, buffer.data(), totalLen);
+    }
+    if (conn && conn->tcpAborted.load()) {
+        return ERR_ABRT;
     }
 
     return ERR_OK;
