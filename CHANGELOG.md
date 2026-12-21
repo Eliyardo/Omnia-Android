@@ -5,6 +5,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [1.4.0] - 2026-12-21
+
+### Features
+- **Live Connection Logs & Session Info**: Added in-app `LogsScreen` (`TunnelLogBuffer` 500-entry ring buffer with filter chips, verbosity selector, copy, Binder-safe capped share, and clear) with aggressive secret/token/challenge/cookie/URL-userinfo redaction. Displays assigned VPN IP and a Reconnect button in `BottomStatusCard`.
+- **Encrypted Saved Credentials, Key Passphrase & MFA**: Added per-profile `CredentialStore` (Android Keystore AES-256-GCM, separate from raw `.ovpn` files), encrypted private key passphrase prompting, and `static-challenge` / `DYNAMIC_CHALLENGE` (MFA) support. `OmniaTileService` reuses saved credentials and opens the app when interactive auth is required.
+- **Seamless Tunnel, Battery Saver & Captive Portal Detection**: Added `tunPersist` / `tun_builder_establish_lite()` support for seamless TUN handoffs, Battery Saver screen off/on pause/resume, and zero-traffic `NET_CAPABILITY_CAPTIVE_PORTAL` detection with persistent notification and main-screen banner.
+- **Shortcuts, HTTPS URL Import & Controls**: Added pinned home-screen shortcuts with optional auto-minimize, HTTPS-only URL profile import with SSRF IP-range filtering and staged endpoint/CA fingerprint review, 4-way confirmation modes (`none`/`disconnect`/`reconnect`/`all`), and a direct shortcut to Android System Always-on VPN settings.
+
+### OpenSSL 3.5.10 LTS & Platform Compliance
+- **OpenSSL 3.1.8 → 3.5.10 LTS**: Rebuilt all 6 static archives (`arm64-v8a`, `armeabi-v7a`, `x86_64`) from SHA-256-verified official OpenSSL `3.5.10` source (supported through `2030-04-08`) with unmodified per-ABI `configuration.h` headers under `<abi>/config_include/openssl/`, updated `OPENSSL_CHECKSUMS.sha256`, added `.github/workflows/build-openssl.yml`, and updated `DEPENDENCIES_AND_LICENSES.md` and `THREAT_MODEL.md`.
+- **16 KB Page-Size Alignment**: Added `-Wl,-z,max-page-size=16384` in `CMakeLists.txt`; all ELF `LOAD` segments across all 3 ABIs now align to `0x4000` for Android 15+ devices.
+
+### Security, Reliability & DNS Hardening
+- **TUN DNS Shim & lwIP**: Fixed RFC 768 UDP checksum `0 -> 0xFFFF`, fragment mask `0x3F`, and `EINTR` handling; fixed `tcpRecvCb` use-after-free on synchronous abort (`ERR_ABRT`) and remote FIN abort handling; serialized DNS shim lifecycle with atomic `tunRealFd` and post-`ovpnThread.join()` teardown; validated `ip4addr_aton`/`ipaddr_aton`, `fcntl`, and UDP/ack lengths; preserved `sendTcpData` stream ordering; removed duplicate cache-miss `resolveHost` query.
+- **Native OpenVPN Lifecycle**: Checked `provide_creds()` return value, kept `running` consistent across `eval.error`/challenge/`connect()` exit, cleaned stale state on aborted retries, hardened `TunnelEngine::initialize()` JNI checks, and logged honest OpenSSL `legacy`-provider status.
+- **Service, Auth & DNS Reload**: Prevented cross-profile credential reuse on `reconnect()`, preserved unremembered creds across `VpnService.prepare()`, preserved standalone `auth-user-pass` on unrelated edits, cleared `CredentialStore` when `remoteHost` changes, fixed `MAX_RECONNECT_ATTEMPTS`/backoff reset and sticky `isKillSwitchBlocking`, added `sessionGeneration` disconnect guard, handled missing-profile FGS teardown, fixed double `ACTION_CONNECT` cred reuse, and moved `pause()`/`resume()` and Keystore flows off the main thread.
+- **DNS Security & Live Reload**: Fixed live DNS reload in Proxy Mode (`remoteDns` mutable) and TUN Mode (`initialDnsLoaded`), added split-tunnel self-routing under custom DNS, enforced RFC 5452 `txId` verification on UDP/TCP replies (preserving RFC 8484 DoH `0x0000` rewriting), and fixed signed `Int` overflow in DoH chunked body parsing.
+- **Polish & Verification**: Fixed `TunnelLogBuffer` snapshot race, polished `Paused` UI/tile states and `LogsScreen` scrolling/selection, added `Password` keyboard options and `remember(profile.id)` keys, moved `clearImportResult()` to `LaunchedEffect`, and resolved code/manifest lint warnings (`0` errors). All `105/105` unit tests pass.
+
+---
+
 ## [1.3.1] - 2026-12-18
 
 ### DNS UX, Reliability & Security Hardening

@@ -146,4 +146,4 @@ Omnia-Android provides two independent networking modes:
 4. **Network Security Config Scope**:
    - `network_security_config.xml` (`cleartextTrafficPermitted="false"`) applies to Android/Java HTTP APIs. OpenVPN 3 Core uses native C++ POSIX sockets via Asio/OpenSSL, so the user-controlled `upstreamProxyAllowCleartext` option operates inside native code when explicitly enabled.
 5. **Vendored Native Stack Currency**:
-   - OpenSSL `3.1.8` reached EOL on 2025-03-14 (migration to OpenSSL `3.5 LTS` recommended), and lwIP is pinned at `2.2.0` (IPv4-only in Proxy Mode).
+   - OpenSSL is pinned at `3.5.10 LTS` (supported through `2030-04-08`, built from SHA-256-verified official source; legacy provider for `BF-CBC`/`DES`/`MD4` is not bundled), and lwIP is pinned at `2.2.0` (IPv4-only in Proxy Mode).
