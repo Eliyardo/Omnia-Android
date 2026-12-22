@@ -67,6 +67,10 @@ void LwipTunnel::unregisterCallbackCtx(int connId) {
 }
 
 bool LwipTunnel::init(int fd) {
+    if (fd < 0) {
+        LOGE("LwipTunnel::init called with invalid fd=%d", fd);
+        return false;
+    }
     tunFd = fd;
 
     /* Make tun fd non-blocking for poll-based event loop */
@@ -121,30 +125,33 @@ void LwipTunnel::configure(const std::string& localIp, int prefixLen,
         netif_set_addr(&tunNetif, &ip, &mask, &gw);
         tunNetif.mtu = effectiveMtu;
     } else {
-        netif_add(&tunNetif, &ip, &mask, &gw, this, netifInitFunc, ip_input);
+        struct netif* added = netif_add(&tunNetif, &ip, &mask, &gw, this, netifInitFunc, ip_input);
+        if (!added) {
+            LOGE("netif_add failed for virtual lwIP interface");
+            return;
+        }
         tunNetif.mtu = effectiveMtu;
         netif_set_default(&tunNetif);
         netif_set_up(&tunNetif);
         netif_set_link_up(&tunNetif);
     }
 
-    /* Configure DNS servers (skip IPv6/malformed addresses when LWIP_IPV6=0) */
-    if (!dns1.empty()) {
-        ip_addr_t dnsAddr = {0};
-        if (ipaddr_aton(dns1.c_str(), &dnsAddr) == 1) {
-            dns_setserver(0, &dnsAddr);
-        } else {
-            LOGW("configure: ignoring invalid/unsupported DNS1 '%s'", dns1.c_str());
+    /* Configure DNS servers (clear unused/invalid slots so prior-session servers never persist) */
+    auto applyDnsSlot = [](u8_t idx, const std::string& raw, const char* label) {
+        if (raw.empty()) {
+            dns_setserver(idx, nullptr);
+            return;
         }
-    }
-    if (!dns2.empty()) {
         ip_addr_t dnsAddr = {0};
-        if (ipaddr_aton(dns2.c_str(), &dnsAddr) == 1) {
-            dns_setserver(1, &dnsAddr);
+        if (ipaddr_aton(raw.c_str(), &dnsAddr) == 1) {
+            dns_setserver(idx, &dnsAddr);
         } else {
-            LOGW("configure: ignoring invalid/unsupported DNS2 '%s'", dns2.c_str());
+            dns_setserver(idx, nullptr);
+            LOGW("configure: ignoring invalid/unsupported %s '%s'", label, raw.c_str());
         }
-    }
+    };
+    applyDnsSlot(0, dns1, "DNS1");
+    applyDnsSlot(1, dns2, "DNS2");
 
     LOGI("lwIP configured: IP=%s/%d GW=%s MTU=%u DNS=%s,%s",
          localIp.c_str(), prefixLen, gateway.c_str(), effectiveMtu,
@@ -155,22 +162,21 @@ void LwipTunnel::setDnsServers(const std::string& dns1, const std::string& dns2)
     std::lock_guard<std::recursive_mutex> lock(lwipMutex);
     if (!initialized) return;
 
-    if (!dns1.empty()) {
-        ip_addr_t dnsAddr;
-        if (ipaddr_aton(dns1.c_str(), &dnsAddr) == 1) {
-            dns_setserver(0, &dnsAddr);
-        } else {
-            LOGW("setDnsServers: invalid IP address '%s'", dns1.c_str());
+    auto applyDnsSlot = [](u8_t idx, const std::string& raw) {
+        if (raw.empty()) {
+            dns_setserver(idx, nullptr);
+            return;
         }
-    }
-    if (!dns2.empty()) {
-        ip_addr_t dnsAddr;
-        if (ipaddr_aton(dns2.c_str(), &dnsAddr) == 1) {
-            dns_setserver(1, &dnsAddr);
+        ip_addr_t dnsAddr = {0};
+        if (ipaddr_aton(raw.c_str(), &dnsAddr) == 1) {
+            dns_setserver(idx, &dnsAddr);
         } else {
-            LOGW("setDnsServers: invalid IP address '%s'", dns2.c_str());
+            dns_setserver(idx, nullptr);
+            LOGW("setDnsServers: invalid IP address '%s'", raw.c_str());
         }
-    }
+    };
+    applyDnsSlot(0, dns1);
+    applyDnsSlot(1, dns2);
 
     LOGI("lwIP DNS servers updated dynamically: DNS1=%s, DNS2=%s",
          dns1.c_str(), dns2.c_str());
@@ -194,6 +200,7 @@ void LwipTunnel::processIncomingPackets() {
     for (int i = 0; i < 64; i++) {  /* Process up to 64 packets per call */
         ssize_t len = read(tunFd, buffer, bufSize);
         if (len <= 0 || len > 65535) {
+            if (len < 0 && errno == EINTR) continue;
             if (len < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                 LOGE("Error reading from tun fd: %s", strerror(errno));
             }
@@ -217,6 +224,10 @@ void LwipTunnel::processIncomingPackets() {
 }
 
 int LwipTunnel::connectTcp(int connId, const std::string& host, int port) {
+    if (port < 1 || port > 65535) {
+        LOGE("connectTcp: invalid port %d for connection %d", port, connId);
+        return -1;
+    }
     std::lock_guard<std::recursive_mutex> lock(lwipMutex);
     if (!initialized) return -1;
 
@@ -340,6 +351,16 @@ int LwipTunnel::sendTcpData(int connId, const uint8_t* data, int length) {
     }
 
     err_t err = tcp_write(pcb, data, (u16_t)toSend, TCP_WRITE_FLAG_COPY);
+    if (err == ERR_MEM) {
+        // Transient segment/queue pool exhaustion; buffer payload for retry in tcpSentCb
+        std::lock_guard<std::mutex> slock(conn->sendMutex);
+        if (static_cast<size_t>(length) > kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes)) {
+            LOGE("Send buffer overflow (>1MB) on ERR_MEM for connId=%d", connId);
+            return -1;
+        }
+        conn->sendBuffer.insert(conn->sendBuffer.end(), data, data + length);
+        return length;
+    }
     if (err != ERR_OK) {
         LOGE("tcp_write failed: %d (connId=%d)", err, connId);
         return -1;
@@ -352,8 +373,8 @@ int LwipTunnel::sendTcpData(int connId, const uint8_t* data, int length) {
         std::lock_guard<std::mutex> slock(conn->sendMutex);
         size_t rem = static_cast<size_t>(length - toSend);
         if (rem > kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes)) {
-            LOGE("Send buffer overflow (>1MB) for connId=%d", connId);
-            return -1;
+            LOGE("Send buffer overflow (>1MB) for connId=%d; returning partial sent=%d", connId, toSend);
+            return toSend;
         }
         conn->sendBuffer.insert(conn->sendBuffer.end(), data + toSend, data + length);
     }
@@ -531,6 +552,11 @@ std::string LwipTunnel::resolveHost(const std::string& hostname) {
             delete rawCtxPtr;
             return "";
         }
+        {
+            std::lock_guard<std::mutex> plock(pendingDnsMutex);
+            std::erase_if(pendingDnsWaiters, [](const std::weak_ptr<DnsWaitContext>& w) { return w.expired(); });
+            pendingDnsWaiters.push_back(sharedCtx);
+        }
     }
 
     std::unique_lock<std::mutex> lk(sharedCtx->mtx);
@@ -547,6 +573,8 @@ void LwipTunnel::shutdown() {
 
     netif_set_down(&tunNetif);
     netif_remove(&tunNetif);
+    dns_setserver(0, nullptr);
+    dns_setserver(1, nullptr);
     for (auto& [id, ctx] : cbContexts) {
         if (ctx) {
             ctx->self.store(nullptr);
@@ -554,8 +582,28 @@ void LwipTunnel::shutdown() {
     }
     cbContexts.clear();
 
+    // Wake any blocked resolveHost() callers immediately so disconnect()/destroy() never stalls 3s
+    cancelPendingDns();
+
     initialized = false;
     LOGI("lwIP shut down");
+}
+
+void LwipTunnel::cancelPendingDns() {
+    std::vector<std::weak_ptr<DnsWaitContext>> waiters;
+    {
+        std::lock_guard<std::mutex> plock(pendingDnsMutex);
+        waiters.swap(pendingDnsWaiters);
+    }
+    for (auto& w : waiters) {
+        if (auto ctx = w.lock()) {
+            {
+                std::lock_guard<std::mutex> lk(ctx->mtx);
+                ctx->done = true;
+            }
+            ctx->cv.notify_all();
+        }
+    }
 }
 
 void LwipTunnel::writeToTun(struct pbuf* p) {
@@ -571,7 +619,10 @@ void LwipTunnel::writeToTun(struct pbuf* p) {
 
     pbuf_copy_partial(p, buffer.data(), totalLen, 0);
 
-    ssize_t written = write(tunFd, buffer.data(), totalLen);
+    ssize_t written;
+    do {
+        written = send(tunFd, buffer.data(), totalLen, MSG_NOSIGNAL);
+    } while (written < 0 && errno == EINTR);
     if (written < 0) {
         if (errno != EAGAIN && errno != EWOULDBLOCK) {
             LOGE("Error writing to tun fd: %s", strerror(errno));
@@ -627,7 +678,11 @@ err_t LwipTunnel::tcpConnectedCb(void* arg, struct tcp_pcb* tpcb, err_t err) {
     LOGD("TCP connected (connId=%d)", connId);
 
     if (self->engine) {
+        auto conn = self->engine->getConnection(connId);
         self->engine->onLwipConnected(connId);
+        if (conn && conn->tcpAborted.load()) {
+            return ERR_ABRT;
+        }
     }
     return ERR_OK;
 }

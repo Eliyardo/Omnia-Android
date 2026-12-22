@@ -427,6 +427,30 @@ class AppSettings(private val context: Context) {
         context.dataStore.edit { it[BYPASS_LAN_TUN] = bypass }
     }
 
+    suspend fun setUpstreamProxyHost(host: String) {
+        context.dataStore.edit { it[UPSTREAM_PROXY_HOST] = host.trim() }
+    }
+
+    suspend fun setUpstreamProxyPort(port: Int) {
+        context.dataStore.edit { it[UPSTREAM_PROXY_PORT] = port }
+    }
+
+    suspend fun setUpstreamProxyUsername(username: String) {
+        context.dataStore.edit { it[UPSTREAM_PROXY_USERNAME] = username.trim() }
+    }
+
+    suspend fun setUpstreamProxyPassword(password: String) {
+        context.dataStore.edit {
+            it[UPSTREAM_PROXY_PASSWORD] = if (password.isNotEmpty()) {
+                com.eliyardo.omnia.security.KeystoreHelper.encrypt(password)
+            } else ""
+        }
+    }
+
+    suspend fun setUpstreamProxyAllowCleartext(allowCleartext: Boolean) {
+        context.dataStore.edit { it[UPSTREAM_PROXY_ALLOW_CLEARTEXT] = allowCleartext }
+    }
+
     suspend fun setUpstreamProxy(
         enabled: Boolean,
         host: String? = null,

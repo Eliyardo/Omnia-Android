@@ -398,4 +398,51 @@ class TunnelDnsResolverTest {
         assertEquals("9.9.9.9", dohDomain.bootstrapEndpoint!!.host)
         assertEquals(DnsProtocol.UDP, dohDomain.bootstrapEndpoint!!.protocol)
     }
+
+    @Test
+    fun dot_rejectsMismatchedTxIdAndFallsBackToSecondary() {
+        var calls = 0
+        val transport = FakeTransport(
+            tlsHandler = { _, _, _, _, written ->
+                calls++
+                val qLen = ((written[0].toInt() and 0xFF) shl 8) or (written[1].toInt() and 0xFF)
+                val rawQ = written.copyOfRange(2, 2 + qLen)
+                val resp = buildAResponse(rawQ, if (calls == 1) "1.2.3.4" else "5.6.7.8")
+                if (calls == 1) {
+                    // Corrupt transaction ID on primary DoT reply
+                    resp[0] = (resp[0].toInt() xor 0xFF).toByte()
+                }
+                frameTcpQuery(resp)
+            }
+        )
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.DOT,
+            primary = DnsEndpoint.parse("tls://1.1.1.1", DnsProtocol.DOT)!!,
+            secondary = DnsEndpoint.parse("tls://9.9.9.9", DnsProtocol.DOT)!!
+        )
+        val resolver = TunnelDnsResolver(cfg, transport)
+        assertEquals("5.6.7.8", resolver.resolveDomain("example.com"))
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun doh_rejectsWrongContentTypeOversizeContentLengthAndUnterminatedChunked() {
+        val badResponses = listOf(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nhello".toByteArray(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 999999\r\n\r\n".toByteArray(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n".toByteArray()
+        )
+        for (rawResp in badResponses) {
+            val transport = FakeTransport(
+                tlsHandler = { _, _, _, _, _ -> rawResp }
+            )
+            val cfg = DnsConfig(
+                protocol = DnsProtocol.DOH,
+                primary = DnsEndpoint.parse("https://1.1.1.1/dns-query", DnsProtocol.DOH)!!
+            )
+            val resolver = TunnelDnsResolver(cfg, transport)
+            val q = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0x1111)
+            assertNull("Expected malformed DoH response to be rejected", resolver.forwardRawQuery(q))
+        }
+    }
 }

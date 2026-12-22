@@ -45,14 +45,15 @@ struct TunnelCallbacks {
     jmethodID onTunDnsQuery = nullptr;
     jmethodID onAuthRequired = nullptr;
     jmethodID onConnectionInfo = nullptr;
+    jmethodID onGetLocalSubnets = nullptr;
 
     JNIEnv* getEnv();
     void log(int level, const char* fmt, ...);
     void stateChanged(int state, const std::string& message);
-    void tunnelConnected(int connId);
-    void tunnelDataReceived(int connId, const uint8_t* data, int length);
-    void tunnelUdpDataReceived(int connId, const std::string& remoteHost, int remotePort, const uint8_t* data, int length);
-    void tunnelConnectionClosed(int connId, const std::string& reason);
+    void tunnelConnected(int connId, long callbackId);
+    void tunnelDataReceived(int connId, long callbackId, const uint8_t* data, int length);
+    void tunnelUdpDataReceived(int connId, long callbackId, const std::string& remoteHost, int remotePort, const uint8_t* data, int length);
+    void tunnelConnectionClosed(int connId, long callbackId, const std::string& reason);
     void statsUpdated(uint64_t bytesIn, uint64_t bytesOut);
     bool protectSocket(int socket);
     int establishVpn(const std::string& ip, int prefix,
@@ -63,6 +64,7 @@ struct TunnelCallbacks {
                      bool rerouteGwIpv4,
                      bool rerouteGwIpv6,
                      const std::vector<std::string>& excludedRoutes);
+    std::vector<std::string> getLocalSubnets(bool ipv6);
     void serverDnsPushed(const std::vector<std::string>& dns);
     std::vector<uint8_t> tunDnsQuery(const uint8_t* query, int length);
     void authRequired(const std::string& type, const std::string& prompt, bool echo, const std::string& cookie);
@@ -130,6 +132,7 @@ public:
     void pause(const std::string& reason);
     void resume();
     void destroy();
+    void cancelPendingDns();
     void setCustomDns(const std::string& dns1, const std::string& dns2);
 
     int openConnection(const std::string& host, int port, long callbackId);
@@ -183,8 +186,11 @@ private:
     std::atomic<bool> interceptDnsEnabled{false};
     std::atomic<bool> dnsShimRunning{false};
     int dnsShimFd[2] = {-1, -1}; /* socketpair: [0]=core side, [1]=shim side */
+    int dnsShimWakeFd = -1;      /* non-blocking eventfd waking dnsShimLoop for worker replies */
     std::atomic<int> tunRealFd{-1}; /* real Android tun0 dup fd owned and closed by shim */
-    std::mutex tunWriteMutex;
+    std::mutex shimOutMutex;
+    std::deque<std::vector<uint8_t>> shimToRealQueue;
+    size_t shimToRealBytes = 0;
     std::mutex dnsShimMutex;
     std::mutex dnsShimLifecycleMutex;
     std::thread dnsShimThread;
@@ -192,8 +198,10 @@ private:
     std::condition_variable dnsQueueCv;
     std::deque<std::pair<int, std::vector<uint8_t>>> dnsJobQueue;
     std::vector<std::thread> dnsWorkerThreads;
-    void dnsShimLoop(int realFd, int shimFd);
+    void dnsShimLoop(int realFd, int shimFd, int wakeFd);
     void dnsWorkerLoop();
+    bool enqueueShimToReal(int expectedRealFd, std::vector<uint8_t> pkt, bool notifyWakeFd = true);
+    void shutdownDnsShimSockets();
     void stopDnsShim();
     void stopDnsShimLocked();
     void handleInterceptedDnsPacket(const std::vector<uint8_t>& packet, int realFd);

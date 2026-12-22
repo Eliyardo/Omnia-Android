@@ -128,21 +128,14 @@ class HttpProxyServer(
         }
     }
 
-    private suspend fun handleConnect(
-        clientSocket: Socket,
-        clientInput: InputStream,
-        clientOutput: OutputStream,
-        target: String
-    ) {
+    internal fun parseConnectTarget(target: String): Pair<String, Int>? {
         val (host, port) = if (target.startsWith("[")) {
             val closeBracket = target.indexOf(']')
-            if (closeBracket < 0) {
-                sendErrorResponse(clientOutput, 400, "Bad Request - malformed IPv6 host")
-                return
+            if (closeBracket <= 1 || closeBracket + 1 >= target.length || target[closeBracket + 1] != ':') {
+                return null
             }
             val h = target.substring(1, closeBracket)
-            val colon = target.indexOf(':', closeBracket)
-            val p = if (colon > 0) target.substring(colon + 1).toIntOrNull() else null
+            val p = target.substring(closeBracket + 2).toIntOrNull()
             Pair(h, p)
         } else {
             val colon = target.lastIndexOf(':')
@@ -150,9 +143,18 @@ class HttpProxyServer(
             val p = if (colon >= 0) target.substring(colon + 1).toIntOrNull() else null
             Pair(h, p)
         }
+        if (host.isBlank() || port == null || port !in 1..65535) return null
+        return Pair(host, port)
+    }
 
-        if (port == null || port !in 1..65535) {
-            sendErrorResponse(clientOutput, 400, "Bad Request - invalid port")
+    private suspend fun handleConnect(
+        clientSocket: Socket,
+        clientInput: InputStream,
+        clientOutput: OutputStream,
+        target: String
+    ) {
+        val (host, port) = parseConnectTarget(target) ?: run {
+            sendErrorResponse(clientOutput, 400, "Bad Request - invalid host or port")
             return
         }
 
@@ -164,10 +166,10 @@ class HttpProxyServer(
         }
 
         val connectedDeferred = CompletableDeferred<Boolean>()
-        val dataChannel = Channel<ByteArray>(CHANNEL_CAPACITY)
+        val dataQueue = RelayByteQueue(RELAY_MAX_QUEUED_BYTES)
         val connectionClosed = AtomicBoolean(false)
         val callback = createTunnelConnectionCallback(
-            clientSocket, connectedDeferred, dataChannel, connectionClosed, "HTTP CONNECT"
+            clientSocket, connectedDeferred, dataQueue, connectionClosed, "HTTP CONNECT"
         )
 
         val connId = tunnelEngine.openConnection(resolvedHost, port, callback)
@@ -194,7 +196,7 @@ class HttpProxyServer(
         clientOutput.flush()
         clientSocket.soTimeout = RELAY_IDLE_TIMEOUT_MS
 
-        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataChannel, connectionClosed)
+        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed)
     }
 
     private suspend fun handlePlainHttp(
@@ -231,10 +233,10 @@ class HttpProxyServer(
         }
 
         val connectedDeferred = CompletableDeferred<Boolean>()
-        val dataChannel = Channel<ByteArray>(CHANNEL_CAPACITY)
+        val dataQueue = RelayByteQueue(RELAY_MAX_QUEUED_BYTES)
         val connectionClosed = AtomicBoolean(false)
         val callback = createTunnelConnectionCallback(
-            clientSocket, connectedDeferred, dataChannel, connectionClosed, "Plain HTTP"
+            clientSocket, connectedDeferred, dataQueue, connectionClosed, "Plain HTTP"
         )
 
         val connId = tunnelEngine.openConnection(resolvedHost, port, callback)
@@ -266,7 +268,7 @@ class HttpProxyServer(
         }
 
         clientSocket.soTimeout = RELAY_IDLE_TIMEOUT_MS
-        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataChannel, connectionClosed)
+        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed)
     }
 
     internal fun buildRewrittenPlainHttpRequest(
@@ -274,7 +276,7 @@ class HttpProxyServer(
         path: String,
         headerLines: List<String>
     ): String {
-        val version = headerLines.firstOrNull()?.split(" ")?.lastOrNull()?.ifBlank { "HTTP/1.1" } ?: "HTTP/1.1"
+        val version = headerLines.firstOrNull()?.split(" ")?.getOrNull(2)?.ifBlank { "HTTP/1.1" } ?: "HTTP/1.1"
         val rewrittenRequest = StringBuilder()
         rewrittenRequest.append("$method $path $version\r\n")
 
@@ -315,15 +317,19 @@ class HttpProxyServer(
         return null // Header too large
     }
 
-    private fun sendErrorResponse(output: OutputStream, code: Int, message: String, extraHeaders: String = "") {
+    internal fun buildErrorResponse(code: Int, message: String, extraHeaders: String = ""): String {
         val body = "<html><body><h1>$code $message</h1></body></html>"
-        val response = "HTTP/1.1 $code $message\r\n" +
+        return "HTTP/1.1 $code $message\r\n" +
             "Content-Type: text/html\r\n" +
             "Content-Length: ${body.length}\r\n" +
             "Connection: close\r\n" +
             extraHeaders +
             "\r\n" +
             body
+    }
+
+    private fun sendErrorResponse(output: OutputStream, code: Int, message: String, extraHeaders: String = "") {
+        val response = buildErrorResponse(code, message, extraHeaders)
         try {
             output.write(response.toByteArray())
             output.flush()

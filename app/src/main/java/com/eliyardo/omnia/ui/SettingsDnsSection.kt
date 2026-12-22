@@ -15,6 +15,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,11 +39,36 @@ fun SettingsDnsSection(
     onEndpointsChange: (String, String) -> Unit,
     onBootstrapChange: (String, String) -> Unit
 ) {
-    var primaryText by remember(customDnsPrimary) { mutableStateOf(customDnsPrimary) }
-    var secondaryText by remember(customDnsSecondary) { mutableStateOf(customDnsSecondary) }
-    var bootstrapText by remember(customDnsBootstrap) { mutableStateOf(customDnsBootstrap) }
-    var lastValidPrimary by remember(customDnsPrimary) { mutableStateOf(customDnsPrimary) }
-    var lastValidSecondary by remember(customDnsSecondary) { mutableStateOf(customDnsSecondary) }
+    var primaryText by remember { mutableStateOf(customDnsPrimary) }
+    var lastSavedPrimary by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(customDnsPrimary) {
+        if (lastSavedPrimary == null || customDnsPrimary != lastSavedPrimary) {
+            primaryText = customDnsPrimary
+        }
+    }
+
+    var secondaryText by remember { mutableStateOf(customDnsSecondary) }
+    var lastSavedSecondary by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(customDnsSecondary) {
+        if (lastSavedSecondary == null || customDnsSecondary != lastSavedSecondary) {
+            secondaryText = customDnsSecondary
+        }
+    }
+
+    var bootstrapText by remember { mutableStateOf(customDnsBootstrap) }
+    var lastSavedBootstrap by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(customDnsBootstrap) {
+        if (lastSavedBootstrap == null || customDnsBootstrap != lastSavedBootstrap) {
+            bootstrapText = customDnsBootstrap
+        }
+    }
+
+    var lastValidPrimary by remember { mutableStateOf(customDnsPrimary) }
+    var lastValidSecondary by remember { mutableStateOf(customDnsSecondary) }
+    LaunchedEffect(customDnsPrimary, customDnsSecondary) {
+        if (lastSavedPrimary == null) lastValidPrimary = customDnsPrimary
+        if (lastSavedSecondary == null) lastValidSecondary = customDnsSecondary
+    }
 
     val parsedPrimary = remember(primaryText) { DnsEndpoint.parseAuto(primaryText) }
     val parsedSecondary = remember(secondaryText) {
@@ -102,6 +128,7 @@ fun SettingsDnsSection(
                         val parsed = DnsEndpoint.parseAuto(v)
                         if (v.isBlank() || parsed != null) {
                             lastValidPrimary = v.trim()
+                            lastSavedPrimary = lastValidPrimary
                             parsed?.let { onProtocolChange(it.protocol.id) }
                             onEndpointsChange(lastValidPrimary, lastValidSecondary)
                         }
@@ -121,6 +148,7 @@ fun SettingsDnsSection(
                         secondaryText = v
                         if (v.isBlank() || DnsEndpoint.parseAuto(v) != null) {
                             lastValidSecondary = v.trim()
+                            lastSavedSecondary = lastValidSecondary
                             onEndpointsChange(lastValidPrimary, lastValidSecondary)
                         }
                     },
@@ -179,6 +207,7 @@ fun SettingsDnsSection(
                                 bootstrapText = v
                                 val parsed = DnsEndpoint.parseBootstrapAuto(v)
                                 if (v.isBlank() || parsed != null) {
+                                    lastSavedBootstrap = v.trim()
                                     onBootstrapChange(
                                         parsed?.protocol?.id ?: DnsProtocol.UDP.id,
                                         v.trim()

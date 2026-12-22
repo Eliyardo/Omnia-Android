@@ -9,7 +9,10 @@
 static std::string jstringToString(JNIEnv* env, jstring jstr) {
     if (!jstr) return "";
     const char* utf = env->GetStringUTFChars(jstr, nullptr);
-    if (!utf) return "";
+    if (!utf) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return "";
+    }
     std::string str(utf);
     env->ReleaseStringUTFChars(jstr, utf);
     return str;
@@ -210,6 +213,15 @@ Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeResolveHostname(
     if (ip.empty()) return nullptr;
 
     return env->NewStringUTF(ip.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeCancelPendingDns(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    auto* engine = reinterpret_cast<TunnelEngine*>(handle);
+    if (engine) {
+        engine->cancelPendingDns();
+    }
 }
 
 JNIEXPORT void JNICALL

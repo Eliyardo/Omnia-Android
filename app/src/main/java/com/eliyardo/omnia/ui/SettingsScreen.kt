@@ -115,17 +115,63 @@ fun SettingsScreen(
     val upstreamProxyPasswordDecryptError by viewModel.settings.upstreamProxyPasswordDecryptError.collectAsState(initial = false)
     val upstreamProxyAllowCleartext by viewModel.settings.upstreamProxyAllowCleartext.collectAsState(initial = false)
 
-    var socks5PortText by remember(socks5Port) { mutableStateOf(socks5Port.toString()) }
-    var httpPortText by remember(httpPort) { mutableStateOf(httpPort.toString()) }
-    var proxyUserText by remember(proxyUsername) { mutableStateOf(proxyUsername) }
-    var proxyPassText by remember(proxyPassword) { mutableStateOf(proxyPassword) }
+    var socks5PortText by remember { mutableStateOf(socks5Port.toString()) }
+    var lastSavedSocks5Port by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(socks5Port) {
+        val v = socks5Port.toString()
+        if (lastSavedSocks5Port == null || v != lastSavedSocks5Port) socks5PortText = v
+    }
 
-    var reconnectDelayText by remember(reconnectDelay) { mutableStateOf(reconnectDelay.toString()) }
+    var httpPortText by remember { mutableStateOf(httpPort.toString()) }
+    var lastSavedHttpPort by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(httpPort) {
+        val v = httpPort.toString()
+        if (lastSavedHttpPort == null || v != lastSavedHttpPort) httpPortText = v
+    }
 
-    var upstreamHostText by remember(upstreamProxyHost) { mutableStateOf(upstreamProxyHost) }
-    var upstreamPortText by remember(upstreamProxyPort) { mutableStateOf(upstreamProxyPort.toString()) }
-    var upstreamUserText by remember(upstreamProxyUsername) { mutableStateOf(upstreamProxyUsername) }
-    var upstreamPassText by remember(upstreamProxyPassword) { mutableStateOf(upstreamProxyPassword) }
+    var proxyUserText by remember { mutableStateOf(proxyUsername) }
+    var lastSavedProxyUser by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(proxyUsername) {
+        if (lastSavedProxyUser == null || proxyUsername != lastSavedProxyUser) proxyUserText = proxyUsername
+    }
+
+    var proxyPassText by remember { mutableStateOf(proxyPassword) }
+    var lastSavedProxyPass by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(proxyPassword) {
+        if (lastSavedProxyPass == null || proxyPassword != lastSavedProxyPass) proxyPassText = proxyPassword
+    }
+
+    var reconnectDelayText by remember { mutableStateOf(reconnectDelay.toString()) }
+    var lastSavedReconnectDelay by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(reconnectDelay) {
+        val v = reconnectDelay.toString()
+        if (lastSavedReconnectDelay == null || v != lastSavedReconnectDelay) reconnectDelayText = v
+    }
+
+    var upstreamHostText by remember { mutableStateOf(upstreamProxyHost) }
+    var lastSavedUpstreamHost by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(upstreamProxyHost) {
+        if (lastSavedUpstreamHost == null || upstreamProxyHost != lastSavedUpstreamHost) upstreamHostText = upstreamProxyHost
+    }
+
+    var upstreamPortText by remember { mutableStateOf(upstreamProxyPort.toString()) }
+    var lastSavedUpstreamPort by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(upstreamProxyPort) {
+        val v = upstreamProxyPort.toString()
+        if (lastSavedUpstreamPort == null || v != lastSavedUpstreamPort) upstreamPortText = v
+    }
+
+    var upstreamUserText by remember { mutableStateOf(upstreamProxyUsername) }
+    var lastSavedUpstreamUser by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(upstreamProxyUsername) {
+        if (lastSavedUpstreamUser == null || upstreamProxyUsername != lastSavedUpstreamUser) upstreamUserText = upstreamProxyUsername
+    }
+
+    var upstreamPassText by remember { mutableStateOf(upstreamProxyPassword) }
+    var lastSavedUpstreamPass by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(upstreamProxyPassword) {
+        if (lastSavedUpstreamPass == null || upstreamProxyPassword != lastSavedUpstreamPass) upstreamPassText = upstreamProxyPassword
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -384,6 +430,7 @@ fun SettingsScreen(
                     socks5PortText = v
                     v.toIntOrNull()?.let { port ->
                         if (port in 1024..65535 && port != httpPort) {
+                            lastSavedSocks5Port = port.toString()
                             scope.launch { viewModel.settings.setSocks5Port(port) }
                         }
                     }
@@ -392,6 +439,7 @@ fun SettingsScreen(
                     httpPortText = v
                     v.toIntOrNull()?.let { port ->
                         if (port in 1024..65535 && port != socks5Port) {
+                            lastSavedHttpPort = port.toString()
                             scope.launch { viewModel.settings.setHttpPort(port) }
                         }
                     }
@@ -399,6 +447,8 @@ fun SettingsScreen(
                 onResetPorts = {
                     socks5PortText = "10880"
                     httpPortText = "10890"
+                    lastSavedSocks5Port = "10880"
+                    lastSavedHttpPort = "10890"
                     scope.launch {
                         viewModel.settings.setSocks5Port(10880)
                         viewModel.settings.setHttpPort(10890)
@@ -415,10 +465,12 @@ fun SettingsScreen(
                 },
                 onProxyUsernameChange = { v ->
                     proxyUserText = v
+                    lastSavedProxyUser = v.trim()
                     scope.launch { viewModel.settings.setProxyUsername(v) }
                 },
                 onProxyPasswordChange = { v ->
                     proxyPassText = v
+                    lastSavedProxyPass = v
                     scope.launch { viewModel.settings.setProxyPassword(v) }
                 },
                 onUpstreamEnabledChange = { enabled ->
@@ -434,36 +486,30 @@ fun SettingsScreen(
                 },
                 onUpstreamHostChange = { v ->
                     upstreamHostText = v
-                    scope.launch {
-                        viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, host = v)
-                    }
+                    lastSavedUpstreamHost = v.trim()
+                    scope.launch { viewModel.settings.setUpstreamProxyHost(v) }
                 },
                 onUpstreamPortChange = { v ->
                     upstreamPortText = v
                     v.toIntOrNull()?.let { p ->
                         if (p in 1..65535) {
-                            scope.launch {
-                                viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, port = p)
-                            }
+                            lastSavedUpstreamPort = p.toString()
+                            scope.launch { viewModel.settings.setUpstreamProxyPort(p) }
                         }
                     }
                 },
                 onUpstreamUserChange = { v ->
                     upstreamUserText = v
-                    scope.launch {
-                        viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, username = v)
-                    }
+                    lastSavedUpstreamUser = v.trim()
+                    scope.launch { viewModel.settings.setUpstreamProxyUsername(v) }
                 },
                 onUpstreamPassChange = { v ->
                     upstreamPassText = v
-                    scope.launch {
-                        viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, password = v)
-                    }
+                    lastSavedUpstreamPass = v
+                    scope.launch { viewModel.settings.setUpstreamProxyPassword(v) }
                 },
                 onUpstreamCleartextChange = { allowed ->
-                    scope.launch {
-                        viewModel.settings.setUpstreamProxy(enabled = upstreamProxyEnabled, allowCleartext = allowed)
-                    }
+                    scope.launch { viewModel.settings.setUpstreamProxyAllowCleartext(allowed) }
                 }
             )
 
@@ -514,7 +560,7 @@ fun SettingsScreen(
                 }
 
                 if (allowLan) {
-                    val isEffectiveLan = proxyAuthEnabled && proxyUserText.isNotBlank() && proxyPassText.isNotEmpty()
+                    val isEffectiveLan = proxyAuthEnabled && proxyUserText.isNotBlank() && proxyPassText.isNotBlank()
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = if (isEffectiveLan) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer
@@ -593,6 +639,7 @@ fun SettingsScreen(
                     reconnectDelayText = v
                     v.toIntOrNull()?.let { delay ->
                         if (delay in 1..120) {
+                            lastSavedReconnectDelay = delay.toString()
                             scope.launch { viewModel.settings.setReconnectDelay(delay) }
                         }
                     }

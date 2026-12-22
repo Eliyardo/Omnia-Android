@@ -50,6 +50,7 @@ object DnsWireCodec {
 
         // QNAME labels
         for (label in clean.split('.')) {
+            require(label.all { it.code in 0x21..0x7E }) { "DNS label must be printable ASCII" }
             val bytes = label.toByteArray(Charsets.US_ASCII)
             require(bytes.isNotEmpty() && bytes.size <= 63) { "Invalid DNS label length" }
             out.write(bytes.size)
@@ -177,6 +178,7 @@ object DnsWireCodec {
 
     private fun readName(buf: ByteArray, startOffset: Int): Pair<String, Int>? {
         val labels = mutableListOf<String>()
+        var expandedLen = 0
         var offset = startOffset
         var nextOffset = -1
         var jumps = 0
@@ -198,6 +200,8 @@ object DnsWireCodec {
             if ((len and 0xC0) != 0) return null
             offset += 1
             if (offset + len > buf.size) return null
+            expandedLen += len + 1
+            if (expandedLen > 255) return null
             labels.add(String(buf, offset, len, Charsets.US_ASCII))
             offset += len
         }

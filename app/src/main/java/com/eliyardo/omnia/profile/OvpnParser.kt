@@ -72,8 +72,8 @@ class OvpnParser {
                 continue
             }
 
-            // Handle inline block boundaries
-            if (trimmed.startsWith("<") && !trimmed.startsWith("</")) {
+            // Handle inline block boundaries (ignore '<tag>' lines inside an already-open inline block)
+            if (!inInlineBlock && trimmed.startsWith("<") && !trimmed.startsWith("</")) {
                 sanitizedLines.add(line)
                 val tag = trimmed.removePrefix("<").removeSuffix(">").trim().lowercase()
                 if (tag in INLINE_TAGS) {

@@ -35,7 +35,12 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/x-openvpn-profile" />
                 <data android:mimeType="application/ovpn" />
+            </intent-filter>
+            <intent-filter tools:ignore="AppLinkUrlError">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="content" />
+                <data android:host="*" />
                 <data android:pathPattern=".*\\.ovpn" />
             </intent-filter>
         </activity>
@@ -51,6 +56,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local proxy server and VPN tunnel" />
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="true" />
         </service>
 
         <service

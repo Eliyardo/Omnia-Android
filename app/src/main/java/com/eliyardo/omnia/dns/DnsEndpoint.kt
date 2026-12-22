@@ -43,7 +43,7 @@ data class DnsEndpoint(
 
     companion object {
         private val VALID_DOMAIN_REGEX =
-            Regex("^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)+[a-zA-Z]{2,63}$")
+            Regex("^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)+([a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{2,59})$")
 
         fun isValidDomain(host: String): Boolean = VALID_DOMAIN_REGEX.matches(host)
 
@@ -107,15 +107,24 @@ data class DnsEndpoint(
                 working.contains("://") -> return null
             }
 
-            // Separate optional path (DoH only)
+            // Reject fragments everywhere
+            if (working.contains('#')) return null
+
+            // Separate optional path/query (DoH only)
             val path: String
             val authority: String
             val slashIdx = working.indexOf('/')
-            if (slashIdx >= 0) {
+            val queryIdx = working.indexOf('?')
+            if (slashIdx >= 0 || queryIdx >= 0) {
                 if (protocol != DnsProtocol.DOH) return null
-                authority = working.substring(0, slashIdx)
-                val rawPath = working.substring(slashIdx)
-                path = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+                val splitIdx = when {
+                    slashIdx >= 0 && queryIdx >= 0 -> minOf(slashIdx, queryIdx)
+                    slashIdx >= 0 -> slashIdx
+                    else -> queryIdx
+                }
+                authority = working.substring(0, splitIdx)
+                val rawTail = working.substring(splitIdx)
+                path = if (rawTail.startsWith("/")) rawTail else "/dns-query$rawTail"
             } else {
                 authority = working
                 path = "/dns-query"

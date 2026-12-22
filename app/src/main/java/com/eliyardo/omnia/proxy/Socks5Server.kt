@@ -136,7 +136,7 @@ class Socks5Server(
 
     internal fun handleUsernamePasswordAuth(input: InputStream, output: OutputStream): Boolean {
         // Fail-closed: refuse auth if server credentials are not properly configured
-        if (authUsername.isBlank() || authPassword.isEmpty()) {
+        if (authUsername.isBlank() || authPassword.isBlank()) {
             output.write(byteArrayOf(0x01, 0x01))
             output.flush()
             return false
@@ -203,6 +203,7 @@ class Socks5Server(
         val portLow = input.read()
         if (portHigh < 0 || portLow < 0) return null
         val destPort = (portHigh shl 8) or portLow
+        if (destPort !in 1..65535) return null
 
         return Socks5Request(command, addressType, destAddress, destPort)
     }
@@ -225,10 +226,10 @@ class Socks5Server(
         }
 
         val connectedDeferred = CompletableDeferred<Boolean>()
-        val dataChannel = Channel<ByteArray>(CHANNEL_CAPACITY)
+        val dataQueue = RelayByteQueue(RELAY_MAX_QUEUED_BYTES)
         val connectionClosed = AtomicBoolean(false)
         val callback = createTunnelConnectionCallback(
-            clientSocket, connectedDeferred, dataChannel, connectionClosed, "SOCKS5"
+            clientSocket, connectedDeferred, dataQueue, connectionClosed, "SOCKS5"
         )
 
         val connId = tunnelEngine.openConnection(host, request.destPort, callback)
@@ -254,7 +255,7 @@ class Socks5Server(
         sendReply(clientOutput, REPLY_SUCCESS)
         clientSocket.soTimeout = RELAY_IDLE_TIMEOUT_MS
 
-        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataChannel, connectionClosed)
+        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed)
     }
 
     private suspend fun handleUdpAssociate(
@@ -297,6 +298,9 @@ class Socks5Server(
         val udpDnsSemaphore = Semaphore(8)
         val udpDnsCacheTtlMs = 60_000L
 
+        data class OutboundUdpPacket(val remoteHost: String, val remotePort: Int, val payload: ByteArray)
+        val udpOutboundQueue = Channel<OutboundUdpPacket>(capacity = 64)
+
         val udpCallback = object : TunnelEngine.TunnelUdpCallback {
             override fun onUdpDataReceived(
                 connId: Int,
@@ -307,36 +311,18 @@ class Socks5Server(
                 length: Int
             ) {
                 if (associationClosed.get() || relaySocket.isClosed) return
-                val clientEndpoint = clientUdpEndpoint.get() ?: return
+                if (clientUdpEndpoint.get() == null) return
+                if (offset < 0 || length < 0 || offset + length > data.size) return
                 lastActivityTime.set(System.currentTimeMillis())
-
-                try {
-                    val remoteIp = InetAddress.getByName(remoteHost)
-                    val ipBytes = remoteIp.address
-                    val atyp = if (ipBytes.size == 16) ATYP_IPV6 else ATYP_IPV4
-
-                    val headerLen = 4 + ipBytes.size + 2
-                    val outPacketBytes = ByteArray(headerLen + length)
-                    outPacketBytes[0] = 0x00
-                    outPacketBytes[1] = 0x00
-                    outPacketBytes[2] = 0x00 // FRAG = 0
-                    outPacketBytes[3] = atyp
-                    System.arraycopy(ipBytes, 0, outPacketBytes, 4, ipBytes.size)
-                    val portOffset = 4 + ipBytes.size
-                    outPacketBytes[portOffset] = ((remotePort shr 8) and 0xFF).toByte()
-                    outPacketBytes[portOffset + 1] = (remotePort and 0xFF).toByte()
-                    System.arraycopy(data, offset, outPacketBytes, portOffset + 2, length)
-
-                    relaySocket.send(DatagramPacket(outPacketBytes, outPacketBytes.size, clientEndpoint))
-                } catch (e: Exception) {
-                    if (!associationClosed.get()) {
-                        Log.d(tag, "Error relaying UDP packet to client: ${e.message}")
-                    }
-                }
+                // Enqueue non-blockingly so lwip-loop thread never blocks on DNS or DatagramSocket.send()
+                udpOutboundQueue.trySend(
+                    OutboundUdpPacket(remoteHost, remotePort, data.copyOfRange(offset, offset + length))
+                )
             }
 
             override fun onUdpClosed(connId: Int, reason: String) {
                 associationClosed.set(true)
+                udpOutboundQueue.close()
             }
         }
 
@@ -356,114 +342,152 @@ class Socks5Server(
 
         try {
             coroutineScope {
-                val udpRelayJob = launch(Dispatchers.IO) {
-                    val inBuf = ByteArray(65536)
-                    val packet = DatagramPacket(inBuf, inBuf.size)
-
-                    while (running.get() && !associationClosed.get() && !relaySocket.isClosed) {
+                val udpOutJob = launch(Dispatchers.IO) {
+                    for (pkt in udpOutboundQueue) {
+                        if (associationClosed.get() || relaySocket.isClosed) break
+                        val clientEndpoint = clientUdpEndpoint.get() ?: continue
                         try {
-                            packet.length = inBuf.size
-                            relaySocket.receive(packet)
-                            lastActivityTime.set(System.currentTimeMillis())
-                        } catch (_: SocketTimeoutException) {
-                            if (System.currentTimeMillis() - lastActivityTime.get() > RELAY_IDLE_TIMEOUT_MS) {
-                                Log.d(tag, "UDP associate relay socket idle timeout exceeded")
+                            val remoteIp = InetAddress.getByName(pkt.remoteHost)
+                            val ipBytes = remoteIp.address
+                            val atyp = if (ipBytes.size == 16) ATYP_IPV6 else ATYP_IPV4
+                            val headerLen = 4 + ipBytes.size + 2
+                            val outPacketBytes = ByteArray(headerLen + pkt.payload.size)
+                            outPacketBytes[0] = 0x00
+                            outPacketBytes[1] = 0x00
+                            outPacketBytes[2] = 0x00 // FRAG = 0
+                            outPacketBytes[3] = atyp
+                            System.arraycopy(ipBytes, 0, outPacketBytes, 4, ipBytes.size)
+                            val portOffset = 4 + ipBytes.size
+                            outPacketBytes[portOffset] = ((pkt.remotePort shr 8) and 0xFF).toByte()
+                            outPacketBytes[portOffset + 1] = (pkt.remotePort and 0xFF).toByte()
+                            System.arraycopy(pkt.payload, 0, outPacketBytes, portOffset + 2, pkt.payload.size)
+                            relaySocket.send(DatagramPacket(outPacketBytes, outPacketBytes.size, clientEndpoint))
+                        } catch (e: Exception) {
+                            if (!associationClosed.get()) {
+                                Log.d(tag, "Error relaying UDP packet to client: ${e.message}")
+                            }
+                        }
+                    }
+                }
+
+                val udpRelayJob = launch(Dispatchers.IO) {
+                    try {
+                        val inBuf = ByteArray(65536)
+                        val packet = DatagramPacket(inBuf, inBuf.size)
+
+                        while (isActive && running.get() && !associationClosed.get() && !relaySocket.isClosed) {
+                            try {
+                                packet.length = inBuf.size
+                                relaySocket.receive(packet)
+                                lastActivityTime.set(System.currentTimeMillis())
+                            } catch (_: SocketTimeoutException) {
+                                if (System.currentTimeMillis() - lastActivityTime.get() > RELAY_IDLE_TIMEOUT_MS) {
+                                    Log.d(tag, "UDP associate relay socket idle timeout exceeded")
+                                    break
+                                }
+                                continue
+                            } catch (_: SocketException) {
+                                break
+                            } catch (e: Exception) {
+                                if (running.get() && !associationClosed.get()) {
+                                    Log.w(tag, "relaySocket receive error: ${e.message}")
+                                }
                                 break
                             }
-                            continue
-                        } catch (_: SocketException) {
-                            break
-                        } catch (e: Exception) {
-                            if (running.get() && !associationClosed.get()) {
-                                Log.w(tag, "relaySocket receive error: ${e.message}")
+
+                            if (packet.address != clientSocket.inetAddress) {
+                                Log.w(tag, "Dropping UDP packet from unauthorized source: ${packet.address}")
+                                continue
                             }
-                            break
-                        }
 
-                        if (packet.address != clientSocket.inetAddress) {
-                            Log.w(tag, "Dropping UDP packet from unauthorized source: ${packet.address}")
-                            continue
-                        }
+                            val currentEndpoint = clientUdpEndpoint.get()
+                            if (currentEndpoint == null) {
+                                clientUdpEndpoint.compareAndSet(null, InetSocketAddress(packet.address, packet.port))
+                            } else if (currentEndpoint.port != packet.port || currentEndpoint.address != packet.address) {
+                                Log.w(tag, "Dropping UDP packet from unexpected endpoint: ${packet.address}:${packet.port}")
+                                continue
+                            }
 
-                        val currentEndpoint = clientUdpEndpoint.get()
-                        if (currentEndpoint == null) {
-                            clientUdpEndpoint.compareAndSet(null, InetSocketAddress(packet.address, packet.port))
-                        } else if (currentEndpoint.port != packet.port || currentEndpoint.address != packet.address) {
-                            Log.w(tag, "Dropping UDP packet from unexpected endpoint: ${packet.address}:${packet.port}")
-                            continue
-                        }
+                            val len = packet.length
+                            if (len < 10) continue
+                            if ((inBuf[2].toInt() and 0xFF) != 0) continue // FRAG != 0 unsupported
 
-                        val len = packet.length
-                        if (len < 10) continue
-                        if ((inBuf[2].toInt() and 0xFF) != 0) continue // FRAG != 0 unsupported
-
-                        when (inBuf[3]) {
-                            ATYP_IPV4 -> {
-                                val dstHost = "${inBuf[4].toInt() and 0xFF}.${inBuf[5].toInt() and 0xFF}.${inBuf[6].toInt() and 0xFF}.${inBuf[7].toInt() and 0xFF}"
-                                val dstPort = ((inBuf[8].toInt() and 0xFF) shl 8) or (inBuf[9].toInt() and 0xFF)
-                                val payloadLen = len - 10
-                                if (dstPort > 0 && payloadLen >= 0) {
-                                    tunnelEngine.sendUdpData(connId, dstHost, dstPort, inBuf, 10, payloadLen)
+                            when (inBuf[3]) {
+                                ATYP_IPV4 -> {
+                                    val dstHost = "${inBuf[4].toInt() and 0xFF}.${inBuf[5].toInt() and 0xFF}.${inBuf[6].toInt() and 0xFF}.${inBuf[7].toInt() and 0xFF}"
+                                    val dstPort = ((inBuf[8].toInt() and 0xFF) shl 8) or (inBuf[9].toInt() and 0xFF)
+                                    val payloadLen = len - 10
+                                    if (dstPort > 0 && payloadLen >= 0) {
+                                        tunnelEngine.sendUdpData(connId, dstHost, dstPort, inBuf, 10, payloadLen)
+                                    }
                                 }
-                            }
-                            ATYP_DOMAIN -> {
-                                val domainLen = inBuf[4].toInt() and 0xFF
-                                if (len < 5 + domainLen + 2) continue
-                                val domain = String(inBuf, 5, domainLen, Charsets.US_ASCII)
-                                val portIdx = 5 + domainLen
-                                val dstPort = ((inBuf[portIdx].toInt() and 0xFF) shl 8) or (inBuf[portIdx + 1].toInt() and 0xFF)
-                                val dataOffset = portIdx + 2
-                                val payloadLen = len - dataOffset
-                                if (dstPort <= 0 || payloadLen < 0) continue
+                                ATYP_DOMAIN -> {
+                                    val domainLen = inBuf[4].toInt() and 0xFF
+                                    if (len < 5 + domainLen + 2) continue
+                                    val domain = String(inBuf, 5, domainLen, Charsets.US_ASCII)
+                                    val portIdx = 5 + domainLen
+                                    val dstPort = ((inBuf[portIdx].toInt() and 0xFF) shl 8) or (inBuf[portIdx + 1].toInt() and 0xFF)
+                                    val dataOffset = portIdx + 2
+                                    val payloadLen = len - dataOffset
+                                    if (dstPort <= 0 || payloadLen < 0) continue
 
-                                val resolver = if (remoteDns) customDnsResolver else null
-                                val now = System.currentTimeMillis()
-                                val cachedIp = if (resolver == null) {
-                                    udpDnsCache[domain]?.takeIf { now < it.second }?.first
-                                } else null
-                                if (cachedIp != null) {
-                                    tunnelEngine.sendUdpData(connId, cachedIp, dstPort, inBuf, dataOffset, payloadLen)
-                                } else {
-                                    // Resolve asynchronously with bounded concurrency so bursts never stall Dispatchers.IO
-                                    val payloadCopy = inBuf.copyOfRange(dataOffset, len)
-                                    launch(Dispatchers.IO) {
-                                        udpDnsSemaphore.withPermit {
-                                            if (associationClosed.get()) return@withPermit
-                                            val resolved = if (remoteDns) {
-                                                if (resolver != null) resolver.resolveDomain(domain)
-                                                else tunnelEngine.resolveHostname(domain)
-                                            } else {
-                                                try { InetAddress.getByName(domain).hostAddress } catch (_: Exception) { null }
-                                            }
-                                            if (!resolved.isNullOrEmpty() && !associationClosed.get()) {
-                                                if (resolver == null) {
-                                                    udpDnsCache[domain] = resolved to (System.currentTimeMillis() + udpDnsCacheTtlMs)
+                                    val resolver = if (remoteDns) customDnsResolver else null
+                                    val now = System.currentTimeMillis()
+                                    val cachedIp = if (resolver == null) {
+                                        udpDnsCache[domain]?.takeIf { now < it.second }?.first
+                                    } else null
+                                    if (cachedIp != null) {
+                                        tunnelEngine.sendUdpData(connId, cachedIp, dstPort, inBuf, dataOffset, payloadLen)
+                                    } else {
+                                        // Acquire permit BEFORE copying up to 65 KB and spawning coroutine
+                                        if (!udpDnsSemaphore.tryAcquire()) continue
+                                        val payloadCopy = inBuf.copyOfRange(dataOffset, len)
+                                        launch(Dispatchers.IO) {
+                                            try {
+                                                if (associationClosed.get()) return@launch
+                                                val resolved = if (remoteDns) {
+                                                    if (resolver != null) resolver.resolveDomain(domain)
+                                                    else tunnelEngine.resolveHostname(domain)
+                                                } else {
+                                                    try { InetAddress.getByName(domain).hostAddress } catch (_: Exception) { null }
                                                 }
-                                                tunnelEngine.sendUdpData(connId, resolved, dstPort, payloadCopy, 0, payloadCopy.size)
+                                                if (!resolved.isNullOrEmpty() && !associationClosed.get()) {
+                                                    if (resolver == null) {
+                                                        udpDnsCache[domain] = resolved to (System.currentTimeMillis() + udpDnsCacheTtlMs)
+                                                    }
+                                                    tunnelEngine.sendUdpData(connId, resolved, dstPort, payloadCopy, 0, payloadCopy.size)
+                                                }
+                                            } finally {
+                                                udpDnsSemaphore.release()
                                             }
                                         }
                                     }
                                 }
-                            }
-                            ATYP_IPV6 -> {
-                                if (len < 22) continue
-                                val dstHost = try {
-                                    InetAddress.getByAddress(inBuf.copyOfRange(4, 20)).hostAddress
-                                } catch (_: Exception) { null }
-                                val dstPort = ((inBuf[20].toInt() and 0xFF) shl 8) or (inBuf[21].toInt() and 0xFF)
-                                val payloadLen = len - 22
-                                if (dstHost != null && dstPort > 0 && payloadLen >= 0) {
-                                    tunnelEngine.sendUdpData(connId, dstHost, dstPort, inBuf, 22, payloadLen)
+                                ATYP_IPV6 -> {
+                                    if (len < 22) continue
+                                    val dstHost = try {
+                                        InetAddress.getByAddress(inBuf.copyOfRange(4, 20)).hostAddress
+                                    } catch (_: Exception) { null }
+                                    val dstPort = ((inBuf[20].toInt() and 0xFF) shl 8) or (inBuf[21].toInt() and 0xFF)
+                                    val payloadLen = len - 22
+                                    if (dstHost != null && dstPort > 0 && payloadLen >= 0) {
+                                        tunnelEngine.sendUdpData(connId, dstHost, dstPort, inBuf, 22, payloadLen)
+                                    }
                                 }
                             }
                         }
+                    } finally {
+                        associationClosed.set(true)
+                        udpOutboundQueue.close()
+                        // Close clientSocket so blocking tcpMonitorJob exits immediately
+                        try { clientSocket.close() } catch (_: Exception) {}
                     }
                 }
 
                 val tcpMonitorJob = launch(Dispatchers.IO) {
                     val dummy = ByteArray(64)
                     try {
-                        while (running.get() && !associationClosed.get()) {
+                        while (isActive && running.get() && !associationClosed.get()) {
                             try {
                                 if (clientInput.read(dummy) < 0) {
                                     Log.d(tag, "TCP control connection closed by client (EOF)")
@@ -481,6 +505,7 @@ class Socks5Server(
                         Log.d(tag, "TCP control connection terminated: ${e.message}")
                     } finally {
                         associationClosed.set(true)
+                        udpOutboundQueue.close()
                         try { relaySocket.close() } catch (_: Exception) {}
                     }
                 }
@@ -492,11 +517,14 @@ class Socks5Server(
 
                 tcpMonitorJob.cancel()
                 udpRelayJob.cancel()
+                udpOutboundQueue.close()
+                udpOutJob.cancel()
             }
         } catch (e: Exception) {
             Log.d(tag, "UDP association terminated: ${e.message}")
         } finally {
             associationClosed.set(true)
+            udpOutboundQueue.close()
             udpDnsCache.clear()
             try { relaySocket.close() } catch (_: Exception) {}
             tunnelEngine.closeUdpConnection(connId)

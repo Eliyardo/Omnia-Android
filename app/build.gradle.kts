@@ -76,8 +76,11 @@ android {
             }
         } catch (e: GradleException) {
             throw e
-        } catch (_: Exception) {
-            // Silently fall back if keystore cannot be inspected
+        } catch (e: Exception) {
+            if (System.getenv("REQUIRE_RELEASE_SIGNING") == "true") {
+                throw GradleException("REQUIRE_RELEASE_SIGNING=true, but failed loading release keystore: ${e.message}", e)
+            }
+            println("=== Warning: could not inspect release keystore: ${e.message} ===")
         }
     }
 
@@ -90,7 +93,6 @@ android {
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
-                enableV1Signing = true
                 enableV2Signing = true
                 enableV3Signing = true
             }

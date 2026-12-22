@@ -138,4 +138,41 @@ class ProfileUpdateTest {
         )
         assertTrue("Standalone auth-user-pass should be preserved when creds unchanged", updated.lines().any { it.trim() == "auth-user-pass" })
     }
+
+    @Test
+    fun testUpdateRawContentHandlesEmptyCleanedLinesAndAuthPasswordStartingWithTag() {
+        val strippedOnly = "up /bin/sh"
+        val updatedEmpty = ProfileManager.updateRawContent(
+            original = strippedOnly,
+            host = "",
+            port = 1194,
+            proto = "udp",
+            username = null,
+            password = null
+        )
+        assertEquals("proto udp", updatedEmpty)
+
+        val pairedAuth = """
+            client
+            remote vpn.example.com 1194 udp
+            <auth-user-pass>
+            olduser
+            <secret_password
+            </auth-user-pass>
+            <ca>
+            dummy
+            </ca>
+        """.trimIndent()
+        val updatedPaired = ProfileManager.updateRawContent(
+            original = pairedAuth,
+            host = "vpn.example.com",
+            port = 443,
+            proto = "tcp",
+            username = "newuser",
+            password = "<new_secret"
+        )
+        assertFalse(updatedPaired.contains("<secret_password"))
+        assertTrue(updatedPaired.contains("remote vpn.example.com 443 tcp"))
+        assertTrue(updatedPaired.contains("<new_secret"))
+    }
 }

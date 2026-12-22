@@ -33,5 +33,11 @@ jobs:
       - name: Verify Prebuilt OpenSSL Binaries Checksums
         run: sha256sum -c app/src/main/cpp/OPENSSL_CHECKSUMS.sha256
 
+      - name: Run Native DNS Shim Unit Tests (ASAN + UBSAN)
+        run: |
+          g++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+            -Iapp/src/main/cpp app/src/test/cpp/dns_shim_test.cpp -o /tmp/dns_shim_test
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 /tmp/dns_shim_test
+
       - name: Build Native Code, Verify R8, and Run Tests
         run: ./gradlew test lintDebug assembleRelease

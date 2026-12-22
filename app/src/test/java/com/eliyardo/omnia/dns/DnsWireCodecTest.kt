@@ -107,4 +107,22 @@ class DnsWireCodecTest {
         assertEquals(0xBE.toByte(), rewritten[0])
         assertEquals(0xEF.toByte(), rewritten[1])
     }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun buildQuery_rejectsNonAsciiLabels() {
+        DnsWireCodec.buildQuery("tést.example.com", DnsWireCodec.TYPE_A, txId = 1)
+    }
+
+    @Test
+    fun parseQuestion_rejectsExpandedNameOver255Bytes() {
+        val out = ByteArrayOutputStream()
+        // Header (12 bytes)
+        out.write(byteArrayOf(0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+        // Start with 60-byte label at offset 12, then jump backwards to itself? No, chain 5 x 55-byte labels via pointers
+        val base = out.size()
+        out.write(55); out.write(ByteArray(55) { 'a'.code.toByte() })
+        out.write(0xC0); out.write(base) // Self-referential pointer that stays <= MAX_COMPRESSION_JUMPS before hitting >255B
+        out.write(byteArrayOf(0x00, 0x01, 0x00, 0x01))
+        assertNull(DnsWireCodec.parseQuestion(out.toByteArray()))
+    }
 }

@@ -84,12 +84,26 @@ class DirectInTunnelTransport : TunnelDnsTransport {
         activeSockets.add(socket)
         return try {
             if (cancelled.get()) return null
-            socket.soTimeout = timeoutMs
-            socket.send(DatagramPacket(query, query.size, addr, port))
+            socket.connect(addr, port)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            val expectedTxId = if (query.size >= 2) {
+                ((query[0].toInt() and 0xFF) shl 8) or (query[1].toInt() and 0xFF)
+            } else -1
+            socket.send(DatagramPacket(query, query.size))
             val respBuf = ByteArray(4096)
-            val respPkt = DatagramPacket(respBuf, respBuf.size)
-            socket.receive(respPkt)
-            respBuf.copyOf(respPkt.length)
+            while (!cancelled.get()) {
+                val remaining = (deadline - System.currentTimeMillis()).toInt()
+                if (remaining <= 0) return null
+                socket.soTimeout = remaining
+                val respPkt = DatagramPacket(respBuf, respBuf.size)
+                socket.receive(respPkt)
+                val data = respBuf.copyOf(respPkt.length)
+                if (expectedTxId >= 0 && DnsWireCodec.parseResponse(data, expectedTxId) == null) {
+                    continue
+                }
+                return data
+            }
+            null
         } catch (e: Exception) {
             if (!cancelled.get()) {
                 val msg = "UDP DNS failed: ${e.javaClass.simpleName}: ${e.message}"
@@ -195,8 +209,33 @@ class DirectInTunnelTransport : TunnelDnsTransport {
  * [TunnelEngine.openConnection] so no DNS or TLS traffic ever leaves the OpenVPN tunnel.
  */
 class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTransport {
+    private val cancelled = AtomicBoolean(false)
+    private val activeClosables = ConcurrentHashMap.newKeySet<java.io.Closeable>()
+    private val activeTcpConnIds = ConcurrentHashMap.newKeySet<Int>()
+    private val activeUdpConnIds = ConcurrentHashMap.newKeySet<Int>()
+
+    override fun cancelAll() {
+        cancelled.set(true)
+        for (c in activeClosables) {
+            try { c.close() } catch (_: Exception) {}
+        }
+        activeClosables.clear()
+        for (id in activeTcpConnIds) {
+            try { engine.closeConnection(id) } catch (_: Exception) {}
+        }
+        activeTcpConnIds.clear()
+        for (id in activeUdpConnIds) {
+            try { engine.closeUdpConnection(id) } catch (_: Exception) {}
+        }
+        activeUdpConnIds.clear()
+    }
 
     override fun exchangeUdp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? {
+        if (cancelled.get()) return null
+        val targetAddr = try { InetAddress.getByName(host) } catch (_: Exception) { null }
+        val expectedTxId = if (query.size >= 2) {
+            ((query[0].toInt() and 0xFF) shl 8) or (query[1].toInt() and 0xFF)
+        } else -1
         val future = CompletableFuture<ByteArray>()
         val connId = engine.openUdpConnection(object : TunnelEngine.TunnelUdpCallback {
             override fun onUdpDataReceived(
@@ -207,9 +246,14 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
                 offset: Int,
                 length: Int
             ) {
-                if (!future.isDone && offset >= 0 && length > 0 && offset + length <= data.size) {
-                    future.complete(data.copyOfRange(offset, offset + length))
-                }
+                if (future.isDone || offset < 0 || length <= 0 || offset + length > data.size) return
+                if (remotePort != port) return
+                val hostMatches = remoteHost == host ||
+                    (targetAddr != null && try { InetAddress.getByName(remoteHost) == targetAddr } catch (_: Exception) { false })
+                if (!hostMatches) return
+                val copy = data.copyOfRange(offset, offset + length)
+                if (expectedTxId >= 0 && DnsWireCodec.parseResponse(copy, expectedTxId) == null) return
+                future.complete(copy)
             }
 
             override fun onUdpClosed(connId: Int, reason: String) {
@@ -217,16 +261,21 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
             }
         })
         if (connId < 0) return null
+        activeUdpConnIds.add(connId)
         return try {
+            if (cancelled.get()) return null
             val sent = engine.sendUdpData(connId, host, port, query, 0, query.size)
             if (sent < 0) return null
             future.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
-            val msg = "Proxy UDP DNS failed: ${e.javaClass.simpleName}: ${e.message}"
-            Log.w("ProxyDnsTransport", msg)
-            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
+            if (!cancelled.get()) {
+                val msg = "Proxy UDP DNS failed: ${e.javaClass.simpleName}: ${e.message}"
+                Log.w("ProxyDnsTransport", msg)
+                TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
+            }
             null
         } finally {
+            activeUdpConnIds.remove(connId)
             engine.closeUdpConnection(connId)
         }
     }
@@ -294,7 +343,9 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
         timeoutMs: Int,
         session: (input: InputStream, write: (ByteArray) -> Unit) -> ByteArray?
     ): ByteArray? {
+        if (cancelled.get()) return null
         val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        activeClosables.add(server)
         server.soTimeout = timeoutMs
         val localPort = server.localPort
         val closed = AtomicBoolean(false)
@@ -306,8 +357,10 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
         val inboundQueue = LinkedBlockingQueue<ByteArray>(64)
 
         return try {
+            if (cancelled.get()) return null
             val tunnelReady = CompletableFuture<Boolean>()
             clientRaw = Socket()
+            activeClosables.add(clientRaw)
             clientRaw.soTimeout = timeoutMs
             clientRaw.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), localPort), timeoutMs)
             val bridge = server.accept()
@@ -317,6 +370,7 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
                 return null
             }
             accepted = bridge
+            activeClosables.add(bridge)
             bridge.soTimeout = timeoutMs
             val bridgeOut = bridge.getOutputStream()
 
@@ -353,6 +407,8 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
                 }
             })
             if (tunnelConnId < 0) return null
+            activeTcpConnIds.add(tunnelConnId)
+            if (cancelled.get()) return null
             if (!tunnelReady.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)) return null
 
             val activeConnId = tunnelConnId
@@ -414,9 +470,13 @@ class ProxyEngineTransport(private val engine: TunnelEngine) : TunnelDnsTranspor
         } finally {
             closed.set(true)
             inboundQueue.offer(ByteArray(0))
-            if (tunnelConnId >= 0) engine.closeConnection(tunnelConnId)
-            try { accepted?.close() } catch (_: Exception) {}
-            try { clientRaw?.close() } catch (_: Exception) {}
+            if (tunnelConnId >= 0) {
+                activeTcpConnIds.remove(tunnelConnId)
+                engine.closeConnection(tunnelConnId)
+            }
+            accepted?.let { activeClosables.remove(it); try { it.close() } catch (_: Exception) {} }
+            clientRaw?.let { activeClosables.remove(it); try { it.close() } catch (_: Exception) {} }
+            activeClosables.remove(server)
             try { server.close() } catch (_: Exception) {}
             try { pumpInThread?.join(500) } catch (_: Exception) {}
             try { pumpOutThread?.join(500) } catch (_: Exception) {}
@@ -575,8 +635,15 @@ class TunnelDnsResolver(
                 val resp = transport.exchangeTcp(endpoint.host, endpoint.port, queryWire, timeoutMs) ?: return null
                 if (DnsWireCodec.parseResponse(resp, expectedTxId = expectedTxId) == null) null else resp
             }
-            DnsProtocol.DOT -> queryDot(endpoint, queryWire)
-            DnsProtocol.DOH -> queryDoh(endpoint, queryWire)
+            DnsProtocol.DOT -> {
+                val resp = queryDot(endpoint, queryWire) ?: return null
+                if (DnsWireCodec.parseResponse(resp, expectedTxId = expectedTxId) == null) null else resp
+            }
+            DnsProtocol.DOH -> {
+                val resp = queryDoh(endpoint, queryWire) ?: return null
+                // RFC 8484 permits txId=0x0000 on DoH responses
+                if (DnsWireCodec.parseResponse(resp, expectedTxId = null) == null) null else resp
+            }
         }
     }
 
@@ -732,8 +799,9 @@ class TunnelDnsResolver(
             return null
         }
 
-        var contentLength = -1
+        var contentLength: Int? = null
         var chunked = false
+        var contentType: String? = null
         for (i in 1 until lines.size) {
             val line = lines[i]
             val colon = line.indexOf(':')
@@ -741,31 +809,45 @@ class TunnelDnsResolver(
             val name = line.substring(0, colon).trim().lowercase()
             val value = line.substring(colon + 1).trim()
             if (name == "content-length") {
-                contentLength = value.toIntOrNull() ?: -1
+                val parsedLen = value.toIntOrNull()
+                if (parsedLen == null || parsedLen < 0 || parsedLen > MAX_DNS_BODY_BYTES) {
+                    return null
+                }
+                contentLength = parsedLen
             } else if (name == "transfer-encoding" && value.contains("chunked", ignoreCase = true)) {
                 chunked = true
+            } else if (name == "content-type") {
+                contentType = value
             }
+        }
+
+        if (contentType != null && !contentType.contains("application/dns-message", ignoreCase = true)) {
+            return null
         }
 
         return when {
             chunked -> readChunkedBody(input)
-            contentLength in 1..MAX_DNS_BODY_BYTES -> {
+            contentLength != null -> {
+                if (contentLength <= 0) return null
                 val body = ByteArray(contentLength)
                 if (readFully(input, body, contentLength)) body else null
             }
-            contentLength == 0 -> null
             else -> readToEof(input)
         }
     }
 
     private fun readChunkedBody(input: InputStream): ByteArray? {
         val out = ByteArrayOutputStream(512)
+        var sawZeroChunk = false
         while (out.size() < MAX_DNS_BODY_BYTES) {
             val line = readAsciiLine(input) ?: return null
             val semi = line.indexOf(';')
             val sizeStr = (if (semi >= 0) line.substring(0, semi) else line).trim()
             val chunkSize = sizeStr.toIntOrNull(16) ?: return null
-            if (chunkSize == 0) break
+            if (chunkSize == 0) {
+                sawZeroChunk = true
+                break
+            }
             if (chunkSize < 0 || chunkSize > MAX_DNS_BODY_BYTES - out.size()) return null
             val chunk = ByteArray(chunkSize)
             if (!readFully(input, chunk, chunkSize)) return null
@@ -775,7 +857,7 @@ class TunnelDnsResolver(
             val n = input.read()
             if (r != '\r'.code || n != '\n'.code) return null
         }
-        return if (out.size() > 0) out.toByteArray() else null
+        return if (sawZeroChunk && out.size() > 0) out.toByteArray() else null
     }
 
     private fun readToEof(input: InputStream): ByteArray? {
@@ -783,11 +865,16 @@ class TunnelDnsResolver(
         val buf = ByteArray(2048)
         while (out.size() < MAX_DNS_BODY_BYTES) {
             val n = input.read(buf)
-            if (n < 0) break
-            val toWrite = n.coerceAtMost(MAX_DNS_BODY_BYTES - out.size())
-            out.write(buf, 0, toWrite)
+            if (n < 0) {
+                return if (out.size() > 0) out.toByteArray() else null
+            }
+            if (n > MAX_DNS_BODY_BYTES - out.size()) {
+                return null // Reject truncated oversized DoH body
+            }
+            out.write(buf, 0, n)
         }
-        return if (out.size() > 0) out.toByteArray() else null
+        // Check if exact EOF follows MAX_DNS_BODY_BYTES
+        return if (input.read() < 0 && out.size() > 0) out.toByteArray() else null
     }
 
     private fun readAsciiLine(input: InputStream): String? {

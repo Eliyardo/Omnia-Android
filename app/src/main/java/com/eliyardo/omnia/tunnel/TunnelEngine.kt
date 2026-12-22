@@ -41,8 +41,10 @@ class TunnelEngine {
     private val _stats = MutableStateFlow(TrafficStats())
     val stats: StateFlow<TrafficStats> = _stats.asStateFlow()
     
-    private val connectionCallbacks = ConcurrentHashMap<Int, TunnelConnectionCallback>()
-    private val udpConnectionCallbacks = ConcurrentHashMap<Int, TunnelUdpCallback>()
+    private val connectionCallbacks = ConcurrentHashMap<Long, TunnelConnectionCallback>()
+    private val udpConnectionCallbacks = ConcurrentHashMap<Long, TunnelUdpCallback>()
+    private val connIdToCallbackId = ConcurrentHashMap<Int, Long>()
+    private val udpConnIdToCallbackId = ConcurrentHashMap<Int, Long>()
     private val callbackIdGenerator = AtomicLong(0)
     
     data class TrafficStats(
@@ -147,6 +149,7 @@ class TunnelEngine {
     }
     
     fun disconnect() {
+        cancelPendingDns()
         handleLock.writeLock().lock()
         try {
             if (nativeHandle == 0L) return
@@ -160,8 +163,21 @@ class TunnelEngine {
             _stats.value = TrafficStats()
             connectionCallbacks.clear()
             udpConnectionCallbacks.clear()
+            connIdToCallbackId.clear()
+            udpConnIdToCallbackId.clear()
         } finally {
             handleLock.writeLock().unlock()
+        }
+    }
+
+    private fun cancelPendingDns() {
+        if (!handleLock.readLock().tryLock()) return
+        try {
+            if (nativeHandle != 0L) {
+                nativeCancelPendingDns(nativeHandle)
+            }
+        } finally {
+            handleLock.readLock().unlock()
         }
     }
 
@@ -188,6 +204,7 @@ class TunnelEngine {
     }
     
     fun destroy() {
+        cancelPendingDns()
         handleLock.writeLock().lock()
         try {
             if (nativeHandle == 0L) return
@@ -197,6 +214,8 @@ class TunnelEngine {
             _state.value = TunnelState.Disconnected
             connectionCallbacks.clear()
             udpConnectionCallbacks.clear()
+            connIdToCallbackId.clear()
+            udpConnIdToCallbackId.clear()
         } finally {
             handleLock.writeLock().unlock()
         }
@@ -207,9 +226,13 @@ class TunnelEngine {
         try {
             if (nativeHandle == 0L) return -1
             val callbackId = callbackIdGenerator.incrementAndGet()
+            // Register BEFORE invoking nativeOpenConnection so fast SYN-ACK/RST callbacks never race
+            connectionCallbacks[callbackId] = callback
             val connId = nativeOpenConnection(nativeHandle, host, port, callbackId)
             if (connId >= 0) {
-                connectionCallbacks[connId] = callback
+                connIdToCallbackId[connId] = callbackId
+            } else {
+                connectionCallbacks.remove(callbackId)
             }
             return connId
         } finally {
@@ -228,8 +251,9 @@ class TunnelEngine {
     }
     
     fun closeConnection(connId: Int) {
+        val cbId = connIdToCallbackId.remove(connId)
         if (!handleLock.readLock().tryLock()) {
-            connectionCallbacks.remove(connId)
+            if (cbId != null) connectionCallbacks.remove(cbId)
             return
         }
         try {
@@ -239,7 +263,7 @@ class TunnelEngine {
         } finally {
             handleLock.readLock().unlock()
         }
-        connectionCallbacks.remove(connId)
+        if (cbId != null) connectionCallbacks.remove(cbId)
     }
 
     fun openUdpConnection(callback: TunnelUdpCallback): Int {
@@ -247,9 +271,12 @@ class TunnelEngine {
         try {
             if (nativeHandle == 0L) return -1
             val callbackId = callbackIdGenerator.incrementAndGet()
+            udpConnectionCallbacks[callbackId] = callback
             val connId = nativeOpenUdpConnection(nativeHandle, callbackId)
             if (connId >= 0) {
-                udpConnectionCallbacks[connId] = callback
+                udpConnIdToCallbackId[connId] = callbackId
+            } else {
+                udpConnectionCallbacks.remove(callbackId)
             }
             return connId
         } finally {
@@ -268,8 +295,9 @@ class TunnelEngine {
     }
 
     fun closeUdpConnection(connId: Int) {
+        val cbId = udpConnIdToCallbackId.remove(connId)
         if (!handleLock.readLock().tryLock()) {
-            udpConnectionCallbacks.remove(connId)
+            if (cbId != null) udpConnectionCallbacks.remove(cbId)
             return
         }
         try {
@@ -279,7 +307,7 @@ class TunnelEngine {
         } finally {
             handleLock.readLock().unlock()
         }
-        udpConnectionCallbacks.remove(connId)
+        if (cbId != null) udpConnectionCallbacks.remove(cbId)
     }
     
     fun resolveHostname(hostname: String): String? {
@@ -368,24 +396,24 @@ class TunnelEngine {
     }
     
     @androidx.annotation.Keep
-    fun onTunnelConnected(connId: Int) {
-        connectionCallbacks[connId]?.onConnected(connId)
+    fun onTunnelConnected(connId: Int, callbackId: Long) {
+        connectionCallbacks[callbackId]?.onConnected(connId)
     }
     
     @androidx.annotation.Keep
-    fun onTunnelDataReceived(connId: Int, data: ByteArray, offset: Int, length: Int) {
-        connectionCallbacks[connId]?.onDataReceived(connId, data, offset, length)
+    fun onTunnelDataReceived(connId: Int, callbackId: Long, data: ByteArray, offset: Int, length: Int) {
+        connectionCallbacks[callbackId]?.onDataReceived(connId, data, offset, length)
     }
 
     @androidx.annotation.Keep
-    fun onTunnelUdpDataReceived(connId: Int, remoteHost: String, remotePort: Int, data: ByteArray, offset: Int, length: Int) {
-        udpConnectionCallbacks[connId]?.onUdpDataReceived(connId, remoteHost, remotePort, data, offset, length)
+    fun onTunnelUdpDataReceived(connId: Int, callbackId: Long, remoteHost: String, remotePort: Int, data: ByteArray, offset: Int, length: Int) {
+        udpConnectionCallbacks[callbackId]?.onUdpDataReceived(connId, remoteHost, remotePort, data, offset, length)
     }
     
     @androidx.annotation.Keep
-    fun onTunnelConnectionClosed(connId: Int, reason: String) {
-        connectionCallbacks[connId]?.onConnectionClosed(connId, reason)
-        connectionCallbacks.remove(connId)
+    fun onTunnelConnectionClosed(connId: Int, callbackId: Long, reason: String) {
+        connectionCallbacks.remove(callbackId)?.onConnectionClosed(connId, reason)
+        connIdToCallbackId.remove(connId, callbackId)
     }
     
     @Volatile private var lastStatsTime: Long = 0L
@@ -437,6 +465,7 @@ class TunnelEngine {
     var onProtectSocketCallback: ((socket: Int) -> Boolean)? = null
     var onServerDnsPushedCallback: ((servers: Array<String>) -> Unit)? = null
     var onTunDnsQueryCallback: ((query: ByteArray) -> ByteArray?)? = null
+    var onGetLocalSubnetsCallback: ((ipv6: Boolean) -> Array<String>)? = null
     var onEstablishVpnCallback: ((
         ip: String,
         prefix: Int,
@@ -463,6 +492,11 @@ class TunnelEngine {
     @androidx.annotation.Keep
     fun onTunDnsQuery(query: ByteArray): ByteArray? {
         return onTunDnsQueryCallback?.invoke(query)
+    }
+
+    @androidx.annotation.Keep
+    fun onGetLocalSubnets(ipv6: Boolean): Array<String> {
+        return onGetLocalSubnetsCallback?.invoke(ipv6) ?: emptyArray()
     }
 
     @androidx.annotation.Keep
@@ -526,6 +560,7 @@ class TunnelEngine {
     private external fun nativeResume(handle: Long)
     private external fun nativeDestroy(handle: Long)
     private external fun nativeSetCustomDns(handle: Long, dns1: String, dns2: String)
+    private external fun nativeCancelPendingDns(handle: Long)
     private external fun nativeOpenConnection(handle: Long, host: String, port: Int, callbackId: Long): Int
     private external fun nativeSendData(handle: Long, connId: Int, data: ByteArray, offset: Int, length: Int): Int
     private external fun nativeAcknowledgeData(handle: Long, connId: Int, length: Int)

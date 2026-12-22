@@ -22,9 +22,11 @@
 #include <atomic>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 /* Forward declaration */
 class TunnelEngine;
+struct DnsWaitContext;
 
 /*
  * LwipTunnel manages the lwIP stack and its virtual network interface.
@@ -83,6 +85,9 @@ public:
     /* Shutdown lwIP */
     void shutdown();
 
+    /* Wake any blocked resolveHost() callers without waiting for lwipMutex shutdown */
+    void cancelPendingDns();
+
     /* Read IP packets from tun fd and inject into lwIP */
     void processIncomingPackets();
 
@@ -93,6 +98,8 @@ private:
     bool initialized = false;
     std::recursive_mutex lwipMutex;
     std::unordered_map<int, std::shared_ptr<CallbackCtx>> cbContexts;
+    std::mutex pendingDnsMutex;
+    std::vector<std::weak_ptr<DnsWaitContext>> pendingDnsWaiters;
 
     std::shared_ptr<CallbackCtx> registerCallbackCtx(int connId);
     void unregisterCallbackCtx(int connId);

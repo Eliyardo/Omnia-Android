@@ -73,6 +73,9 @@ class ProfileManager(private val context: Context) {
             var hadStandaloneAuth = false
             val cleanedLines = mutableListOf<String>()
 
+            // Track whether each <auth-user-pass> has a matching </auth-user-pass> so paired blocks
+            // never leak passwords starting with '<', 'remote ', or 'proto ' as top-level directives.
+            val hasClosingAuthTag = lines.any { it.trim().lowercase().startsWith("</auth-user-pass>") }
             var inAuthBlock = false
 
             for (line in lines) {
@@ -89,8 +92,9 @@ class ProfileManager(private val context: Context) {
                     continue
                 }
                 if (inAuthBlock) {
-                    // Prevent unclosed <auth-user-pass> tags from swallowing the entire rest of the file
-                    if (trimmed.startsWith("<") || trimmed.startsWith("remote ", ignoreCase = true) || trimmed.startsWith("proto ", ignoreCase = true)) {
+                    if (!hasClosingAuthTag &&
+                        (trimmed.startsWith("<") || lower.startsWith("remote ") || lower.startsWith("proto "))
+                    ) {
                         inAuthBlock = false
                     } else {
                         continue // Skip old username/password lines
@@ -100,7 +104,15 @@ class ProfileManager(private val context: Context) {
                 // Update only the primary remote directive; preserve subsequent remotes for failover
                 if (lower.startsWith("remote ") || lower == "remote") {
                     if (!remoteUpdated && safeHost.isNotBlank()) {
-                        cleanedLines.add("remote $safeHost $port")
+                        val tokens = trimmed.split("\\s+".toRegex())
+                        val existingRemoteProto = tokens.getOrNull(3)?.lowercase()
+                            ?.takeIf { it.startsWith("udp") || it.startsWith("tcp") }
+                        val remoteProtoSuffix = when {
+                            safeProto.isNotBlank() && existingRemoteProto != null -> " $safeProto"
+                            existingRemoteProto != null -> " $existingRemoteProto"
+                            else -> ""
+                        }
+                        cleanedLines.add("remote $safeHost $port$remoteProtoSuffix")
                         remoteUpdated = true
                     } else {
                         cleanedLines.add(line)
@@ -140,9 +152,9 @@ class ProfileManager(private val context: Context) {
                 cleanedLines.add(0, "remote $safeHost $port")
             }
 
-            // If proto was not in the file, add it
+            // If proto was not in the file, add it safely even when cleanedLines is empty
             if (!protoUpdated && safeProto.isNotBlank()) {
-                cleanedLines.add(1, "proto $safeProto")
+                cleanedLines.add(if (cleanedLines.isNotEmpty()) 1 else 0, "proto $safeProto")
             }
 
             // Add updated credentials if username provided; preserve standalone auth-user-pass when unchanged (null)
@@ -206,8 +218,22 @@ class ProfileManager(private val context: Context) {
 
                     if (content != null) {
                         val result = parser.parse(content, name)
-                        result.profile?.let { profile ->
+                        val profile = result.profile
+                        if (profile != null) {
                             loaded.add(profile.copy(id = id, name = name, importedAt = importedAt))
+                        } else {
+                            Log.w(TAG, "Profile $id decrypted but failed parsing; surfacing as corrupted")
+                            loaded.add(
+                                OvpnProfile(
+                                    id = id,
+                                    name = name,
+                                    rawContent = content,
+                                    importedAt = importedAt,
+                                    isCorrupted = true,
+                                    decryptionError = result.errors.firstOrNull() ?: "Profile could not be parsed",
+                                    errors = result.errors.ifEmpty { listOf("Parse failed") }
+                                )
+                            )
                         }
                     } else {
                         // Keystore key invalid or ciphertext corrupted: surface clearly in UI rather than dropping silently (M8)
@@ -451,14 +477,18 @@ class ProfileManager(private val context: Context) {
         return readEncryptedProfile(profileId)
     }
 
+    private val activeProfileLock = Any()
+
     fun setActiveProfile(profileId: String) {
-        val found = _profiles.value.find { it.id == profileId }
-        _activeProfile.value = found
-        val activeIdFile = File(profilesDir, ACTIVE_PROFILE_FILE)
-        if (found != null) {
-            activeIdFile.writeText(profileId)
-        } else {
-            if (activeIdFile.exists()) activeIdFile.delete()
+        synchronized(activeProfileLock) {
+            val found = _profiles.value.find { it.id == profileId }
+            _activeProfile.value = found
+            val activeIdFile = File(profilesDir, ACTIVE_PROFILE_FILE)
+            if (found != null) {
+                activeIdFile.writeText(profileId)
+            } else {
+                if (activeIdFile.exists()) activeIdFile.delete()
+            }
         }
     }
 

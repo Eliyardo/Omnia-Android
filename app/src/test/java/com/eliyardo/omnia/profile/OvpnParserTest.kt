@@ -316,4 +316,27 @@ class OvpnParserTest {
         assertEquals("Enter OTP code", p.staticChallenge)
         assertTrue(p.staticChallengeEcho)
     }
+
+    @Test
+    fun testTagLikePasswordInsideAuthUserPassDoesNotHijackInlineBlock() {
+        val ovpn = """
+            client
+            remote vpn.example.com 1194
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIIB...
+            -----END CERTIFICATE-----
+            </ca>
+            <auth-user-pass>
+            myuser
+            <key>not_really_a_key
+            </auth-user-pass>
+        """.trimIndent()
+        val result = parser.parse(ovpn, "tagpass.ovpn")
+        assertNotNull(result.profile)
+        val p = result.profile!!
+        assertFalse("Tag-like password must not set hasKey", p.hasKey)
+        assertEquals("myuser", p.inlineUsername)
+        assertEquals("<key>not_really_a_key", p.inlinePassword)
+    }
 }

@@ -5,7 +5,6 @@ import com.eliyardo.omnia.dns.TunnelDnsResolver
 import com.eliyardo.omnia.settings.AppSettings
 import com.eliyardo.omnia.tunnel.TunnelEngine
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -39,7 +38,7 @@ abstract class ProxyServerBase(
         const val RELAY_IDLE_TIMEOUT_MS = 900_000 // 15-minute idle timeout
         const val MAX_CONCURRENT_CONNECTIONS = 64
         const val POOL_THREADS = MAX_CONCURRENT_CONNECTIONS * 2 + 2
-        const val CHANNEL_CAPACITY = 128
+        const val RELAY_MAX_QUEUED_BYTES = RelayByteQueue.DEFAULT_MAX_BYTES
     }
 
     private var serverSocket: ServerSocket? = null
@@ -81,14 +80,14 @@ abstract class ProxyServerBase(
     protected abstract suspend fun handleClient(clientSocket: Socket)
 
     fun start(): Boolean {
-        if (running.get()) return true
+        if (!running.compareAndSet(false, true)) return true
 
+        var ss: ServerSocket? = null
         return try {
-            val ss = ServerSocket()
+            ss = ServerSocket()
             ss.reuseAddress = true
             ss.bind(InetSocketAddress(bindAddress, port))
             serverSocket = ss
-            running.set(true)
 
             scope.launch {
                 Log.i(tag, "Server started on $bindAddress:$port")
@@ -96,6 +95,9 @@ abstract class ProxyServerBase(
             }
             true
         } catch (e: Exception) {
+            running.set(false)
+            try { ss?.close() } catch (_: Exception) {}
+            serverSocket = null
             Log.e(tag, "Failed to start server on $bindAddress:$port", e)
             false
         }
@@ -151,7 +153,7 @@ abstract class ProxyServerBase(
     }
 
     protected fun verifyCredentialsConstantTime(userBytes: ByteArray, passBytes: ByteArray): Boolean {
-        if (authUsername.isBlank() || authPassword.isEmpty()) return false
+        if (authUsername.isBlank() || authPassword.isBlank()) return false
         val userMatches = MessageDigest.isEqual(userBytes, authUsername.toByteArray(Charsets.UTF_8))
         val passMatches = MessageDigest.isEqual(passBytes, authPassword.toByteArray(Charsets.UTF_8))
         return userMatches && passMatches
@@ -160,7 +162,7 @@ abstract class ProxyServerBase(
     protected fun createTunnelConnectionCallback(
         clientSocket: Socket,
         connectedDeferred: CompletableDeferred<Boolean>,
-        dataChannel: Channel<ByteArray>,
+        dataQueue: RelayByteQueue,
         connectionClosed: AtomicBoolean,
         label: String
     ): TunnelEngine.TunnelConnectionCallback = object : TunnelEngine.TunnelConnectionCallback {
@@ -170,11 +172,11 @@ abstract class ProxyServerBase(
 
         override fun onDataReceived(connId: Int, data: ByteArray, offset: Int, length: Int) {
             val copy = data.copyOfRange(offset, offset + length)
-            val result = dataChannel.trySend(copy)
-            if (result.isFailure && !connectionClosed.get()) {
-                Log.w(tag, "$label relay channel full or closed (connId=$connId); aborting connection")
+            val queued = dataQueue.trySend(copy)
+            if (!queued && !connectionClosed.get()) {
+                Log.w(tag, "$label relay byte queue full (>${dataQueue.maxBytes} B) or closed (connId=$connId); aborting connection")
                 connectionClosed.set(true)
-                dataChannel.close()
+                dataQueue.closeAndDrain()
                 tunnelEngine.closeConnection(connId)
                 try { clientSocket.close() } catch (_: Exception) {}
             }
@@ -183,13 +185,13 @@ abstract class ProxyServerBase(
         override fun onConnectionClosed(connId: Int, reason: String) {
             connectionClosed.set(true)
             if (!connectedDeferred.isCompleted) connectedDeferred.complete(false)
-            dataChannel.close()
+            dataQueue.close()
         }
 
         override fun onError(connId: Int, error: String) {
             connectionClosed.set(true)
             if (!connectedDeferred.isCompleted) connectedDeferred.complete(false)
-            dataChannel.close()
+            dataQueue.close()
         }
     }
 
@@ -198,7 +200,7 @@ abstract class ProxyServerBase(
         clientInput: InputStream,
         clientOutput: OutputStream,
         connId: Int,
-        dataChannel: Channel<ByteArray>,
+        dataQueue: RelayByteQueue,
         connectionClosed: AtomicBoolean
     ) {
         try {
@@ -220,16 +222,20 @@ abstract class ProxyServerBase(
                     } catch (_: IOException) {
                         failed = true
                     } finally {
-                        // On clean client EOF (TCP half-close), let tunnelToClient finish draining server response
+                        // On clean client EOF (TCP half-close), let tunnelToClient finish draining server response.
+                        // On error/RST/timeout, close dataQueue + socket too so tunnelToClient.join() never deadlocks.
                         if (failed) {
+                            connectionClosed.set(true)
+                            dataQueue.closeAndDrain()
                             tunnelEngine.closeConnection(connId)
+                            try { clientSocket.close() } catch (_: Exception) {}
                         }
                     }
                 }
 
                 val tunnelToClient = launch(proxyDispatcher) {
                     try {
-                        for (data in dataChannel) {
+                        dataQueue.consumeEach { data ->
                             clientOutput.write(data)
                             clientOutput.flush()
                             tunnelEngine.acknowledgeData(connId, data.size)
@@ -248,6 +254,7 @@ abstract class ProxyServerBase(
         } catch (e: Exception) {
             Log.d(tag, "Relay ended: ${e.message}")
         } finally {
+            dataQueue.closeAndDrain()
             tunnelEngine.closeConnection(connId)
         }
     }

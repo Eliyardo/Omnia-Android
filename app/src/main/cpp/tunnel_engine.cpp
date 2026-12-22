@@ -3,11 +3,13 @@
  */
 
 #include "tunnel_engine.h"
+#include "dns_shim_utils.h"
 #include "lwip_tunnel.h"
 #include "openvpn_client_impl.h"
 
 #include <android/log.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 #include <poll.h>
 #include <cerrno>
@@ -60,21 +62,46 @@ JNIEnv* TunnelCallbacks::getEnv() {
     return env;
 }
 
+static void truncateToUtf8Boundary(char* buf, size_t maxLen) {
+        size_t len = strnlen(buf, maxLen);
+        if (len == 0) return;
+        // Walk back past any incomplete trailing UTF-8 sequence (continuation bytes 0b10xxxxxx)
+        size_t end = len;
+        while (end > 0 && (static_cast<unsigned char>(buf[end - 1]) & 0xC0) == 0x80) {
+            --end;
+        }
+        if (end > 0) {
+            unsigned char lead = static_cast<unsigned char>(buf[end - 1]);
+            size_t needed = 1;
+            if ((lead & 0xE0) == 0xC0) needed = 2;
+            else if ((lead & 0xF0) == 0xE0) needed = 3;
+            else if ((lead & 0xF8) == 0xF0) needed = 4;
+            if (len - (end - 1) < needed) {
+                buf[end - 1] = '\0';
+                return;
+            }
+        }
+    buf[len] = '\0';
+}
+
 void TunnelCallbacks::log(int level, const char* fmt, ...) {
     char buf[1024];
     va_list args;
     va_start(args, fmt);
     vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
+    truncateToUtf8Boundary(buf, sizeof(buf) - 1);
 
     JNIEnv* env = getEnv();
     if (env && engineObj && onLog) {
         jstring msg = env->NewStringUTF(buf);
-        env->CallVoidMethod(engineObj, onLog, level, msg);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
+        if (!msg) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        } else {
+            env->CallVoidMethod(engineObj, onLog, level, msg);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(msg);
         }
-        env->DeleteLocalRef(msg);
     }
 
     /* Also log to logcat (errors and warnings always; info/debug in debug builds only) */
@@ -96,25 +123,25 @@ void TunnelCallbacks::stateChanged(int state, const std::string& message) {
     JNIEnv* env = getEnv();
     if (env && engineObj && onVpnStateChanged) {
         jstring msg = env->NewStringUTF(message.c_str());
-        env->CallVoidMethod(engineObj, onVpnStateChanged, state, msg);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
+        if (!msg) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return;
         }
+        env->CallVoidMethod(engineObj, onVpnStateChanged, state, msg);
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(msg);
     }
 }
 
-void TunnelCallbacks::tunnelConnected(int connId) {
+void TunnelCallbacks::tunnelConnected(int connId, long callbackId) {
     JNIEnv* env = getEnv();
     if (env && engineObj && onTunnelConnected) {
-        env->CallVoidMethod(engineObj, onTunnelConnected, connId);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
+        env->CallVoidMethod(engineObj, onTunnelConnected, connId, static_cast<jlong>(callbackId));
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
 }
 
-void TunnelCallbacks::tunnelDataReceived(int connId, const uint8_t* data, int length) {
+void TunnelCallbacks::tunnelDataReceived(int connId, long callbackId, const uint8_t* data, int length) {
     if (!data || length <= 0) return;
     JNIEnv* env = getEnv();
     if (env && engineObj && onTunnelDataReceived) {
@@ -124,46 +151,47 @@ void TunnelCallbacks::tunnelDataReceived(int connId, const uint8_t* data, int le
             return;
         }
         env->SetByteArrayRegion(jdata, 0, length, reinterpret_cast<const jbyte*>(data));
-        env->CallVoidMethod(engineObj, onTunnelDataReceived, connId, jdata, 0, length);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
+        env->CallVoidMethod(engineObj, onTunnelDataReceived, connId, static_cast<jlong>(callbackId), jdata, 0, length);
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(jdata);
     }
 }
 
-void TunnelCallbacks::tunnelUdpDataReceived(int connId, const std::string& remoteHost, int remotePort, const uint8_t* data, int length) {
+void TunnelCallbacks::tunnelUdpDataReceived(int connId, long callbackId, const std::string& remoteHost, int remotePort, const uint8_t* data, int length) {
     if (!data || length < 0) return;
     JNIEnv* env = getEnv();
     if (env && engineObj && onTunnelUdpDataReceived) {
         jstring jHost = env->NewStringUTF(remoteHost.c_str());
-        jbyteArray jdata = env->NewByteArray(length);
-        if (!jHost || !jdata) {
-            if (jHost) env->DeleteLocalRef(jHost);
-            if (jdata) env->DeleteLocalRef(jdata);
+        if (!jHost) {
             if (env->ExceptionCheck()) env->ExceptionClear();
+            return;
+        }
+        jbyteArray jdata = env->NewByteArray(length);
+        if (!jdata) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(jHost);
             return;
         }
         if (length > 0) {
             env->SetByteArrayRegion(jdata, 0, length, reinterpret_cast<const jbyte*>(data));
         }
-        env->CallVoidMethod(engineObj, onTunnelUdpDataReceived, connId, jHost, (jint)remotePort, jdata, 0, length);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
+        env->CallVoidMethod(engineObj, onTunnelUdpDataReceived, connId, static_cast<jlong>(callbackId), jHost, (jint)remotePort, jdata, 0, length);
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(jHost);
         env->DeleteLocalRef(jdata);
     }
 }
 
-void TunnelCallbacks::tunnelConnectionClosed(int connId, const std::string& reason) {
+void TunnelCallbacks::tunnelConnectionClosed(int connId, long callbackId, const std::string& reason) {
     JNIEnv* env = getEnv();
     if (env && engineObj && onTunnelConnectionClosed) {
         jstring msg = env->NewStringUTF(reason.c_str());
-        env->CallVoidMethod(engineObj, onTunnelConnectionClosed, connId, msg);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
+        if (!msg) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return;
         }
+        env->CallVoidMethod(engineObj, onTunnelConnectionClosed, connId, static_cast<jlong>(callbackId), msg);
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(msg);
     }
 }
@@ -200,50 +228,99 @@ int TunnelCallbacks::establishVpn(const std::string& ip, int prefix,
     JNIEnv* env = getEnv();
     if (!env || !engineObj || !onEstablishVpn) return -1;
 
+    auto buildStringArray = [env](jclass strCls, const std::vector<std::string>& items) -> jobjectArray {
+        jobjectArray arr = env->NewObjectArray(static_cast<jsize>(items.size()), strCls, nullptr);
+        if (!arr) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return nullptr;
+        }
+        for (size_t i = 0; i < items.size(); ++i) {
+            jstring s = env->NewStringUTF(items[i].c_str());
+            if (!s) {
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                env->DeleteLocalRef(arr);
+                return nullptr;
+            }
+            env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
+            env->DeleteLocalRef(s);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                env->DeleteLocalRef(arr);
+                return nullptr;
+            }
+        }
+        return arr;
+    };
+
     jstring jip = env->NewStringUTF(ip.c_str());
+    if (!jip) { if (env->ExceptionCheck()) env->ExceptionClear(); return -1; }
     jstring jipv6 = env->NewStringUTF(ipv6.c_str());
+    if (!jipv6) { if (env->ExceptionCheck()) env->ExceptionClear(); env->DeleteLocalRef(jip); return -1; }
     jclass strCls = env->FindClass("java/lang/String");
-
-    jobjectArray jdns = env->NewObjectArray((jsize)dns.size(), strCls, nullptr);
-    for (size_t i = 0; i < dns.size(); ++i) {
-        jstring s = env->NewStringUTF(dns[i].c_str());
-        env->SetObjectArrayElement(jdns, (jsize)i, s);
-        env->DeleteLocalRef(s);
+    if (!strCls) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(jip);
+        env->DeleteLocalRef(jipv6);
+        return -1;
     }
 
-    jobjectArray jroutes = env->NewObjectArray((jsize)routes.size(), strCls, nullptr);
-    for (size_t i = 0; i < routes.size(); ++i) {
-        jstring s = env->NewStringUTF(routes[i].c_str());
-        env->SetObjectArrayElement(jroutes, (jsize)i, s);
-        env->DeleteLocalRef(s);
+    jobjectArray jdns = buildStringArray(strCls, dns);
+    jobjectArray jroutes = jdns ? buildStringArray(strCls, routes) : nullptr;
+    jobjectArray jexcluded = jroutes ? buildStringArray(strCls, excludedRoutes) : nullptr;
+    jint fd = -1;
+    if (jdns && jroutes && jexcluded) {
+        fd = env->CallIntMethod(engineObj, onEstablishVpn,
+                                jip, (jint)prefix, jipv6, (jint)prefixIpv6, (jint)mtu,
+                                jdns, jroutes,
+                                rerouteGwIpv4 ? JNI_TRUE : JNI_FALSE,
+                                rerouteGwIpv6 ? JNI_TRUE : JNI_FALSE,
+                                jexcluded);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            fd = -1;
+        }
     }
-
-    jobjectArray jexcluded = env->NewObjectArray((jsize)excludedRoutes.size(), strCls, nullptr);
-    for (size_t i = 0; i < excludedRoutes.size(); ++i) {
-        jstring s = env->NewStringUTF(excludedRoutes[i].c_str());
-        env->SetObjectArrayElement(jexcluded, (jsize)i, s);
-        env->DeleteLocalRef(s);
-    }
-
-    jint fd = env->CallIntMethod(engineObj, onEstablishVpn,
-                                 jip, (jint)prefix, jipv6, (jint)prefixIpv6, (jint)mtu,
-                                 jdns, jroutes,
-                                 rerouteGwIpv4 ? JNI_TRUE : JNI_FALSE,
-                                 rerouteGwIpv6 ? JNI_TRUE : JNI_FALSE,
-                                 jexcluded);
 
     env->DeleteLocalRef(jip);
     env->DeleteLocalRef(jipv6);
-    env->DeleteLocalRef(jdns);
-    env->DeleteLocalRef(jroutes);
-    env->DeleteLocalRef(jexcluded);
+    if (jdns) env->DeleteLocalRef(jdns);
+    if (jroutes) env->DeleteLocalRef(jroutes);
+    if (jexcluded) env->DeleteLocalRef(jexcluded);
     env->DeleteLocalRef(strCls);
+    return (int)fd;
+}
 
+std::vector<std::string> TunnelCallbacks::getLocalSubnets(bool ipv6) {
+    std::vector<std::string> out;
+    JNIEnv* env = getEnv();
+    if (!env || !engineObj || !onGetLocalSubnets) return out;
+    jobjectArray jarr = static_cast<jobjectArray>(
+        env->CallObjectMethod(engineObj, onGetLocalSubnets, ipv6 ? JNI_TRUE : JNI_FALSE));
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
-        return -1;
+        return out;
     }
-    return (int)fd;
+    if (!jarr) return out;
+    jsize len = env->GetArrayLength(jarr);
+    for (jsize i = 0; i < len; ++i) {
+        jstring s = static_cast<jstring>(env->GetObjectArrayElement(jarr, i));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            break;
+        }
+        if (s) {
+            const char* utf = env->GetStringUTFChars(s, nullptr);
+            if (utf) {
+                out.emplace_back(utf);
+                env->ReleaseStringUTFChars(s, utf);
+            } else if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            env->DeleteLocalRef(s);
+        }
+    }
+    env->DeleteLocalRef(jarr);
+    return out;
 }
 
 void TunnelCallbacks::serverDnsPushed(const std::vector<std::string>& dns) {
@@ -251,17 +328,35 @@ void TunnelCallbacks::serverDnsPushed(const std::vector<std::string>& dns) {
     if (!env || !engineObj || !onServerDnsPushed) return;
 
     jclass strCls = env->FindClass("java/lang/String");
-    if (!strCls) return;
+    if (!strCls) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
+    }
     jobjectArray jdns = env->NewObjectArray((jsize)dns.size(), strCls, nullptr);
+    if (!jdns) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(strCls);
+        return;
+    }
     for (size_t i = 0; i < dns.size(); ++i) {
         jstring s = env->NewStringUTF(dns[i].c_str());
+        if (!s) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(jdns);
+            env->DeleteLocalRef(strCls);
+            return;
+        }
         env->SetObjectArrayElement(jdns, (jsize)i, s);
         env->DeleteLocalRef(s);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(jdns);
+            env->DeleteLocalRef(strCls);
+            return;
+        }
     }
     env->CallVoidMethod(engineObj, onServerDnsPushed, jdns);
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(jdns);
     env->DeleteLocalRef(strCls);
 }
@@ -273,7 +368,10 @@ std::vector<uint8_t> TunnelCallbacks::tunDnsQuery(const uint8_t* query, int leng
     if (!env || !engineObj || !onTunDnsQuery) return result;
 
     jbyteArray jquery = env->NewByteArray(length);
-    if (!jquery) return result;
+    if (!jquery) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return result;
+    }
     env->SetByteArrayRegion(jquery, 0, length, reinterpret_cast<const jbyte*>(query));
 
     jbyteArray jresp = static_cast<jbyteArray>(env->CallObjectMethod(engineObj, onTunDnsQuery, jquery));
@@ -298,15 +396,15 @@ void TunnelCallbacks::authRequired(const std::string& type, const std::string& p
     JNIEnv* env = getEnv();
     if (!env || !engineObj || !onAuthRequired) return;
     jstring jtype = env->NewStringUTF(type.c_str());
-    jstring jprompt = env->NewStringUTF(prompt.c_str());
-    jstring jcookie = env->NewStringUTF(cookie.c_str());
-    env->CallVoidMethod(engineObj, onAuthRequired, jtype, jprompt, echo ? JNI_TRUE : JNI_FALSE, jcookie);
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
+    jstring jprompt = jtype ? env->NewStringUTF(prompt.c_str()) : nullptr;
+    jstring jcookie = jprompt ? env->NewStringUTF(cookie.c_str()) : nullptr;
+    if (jtype && jprompt && jcookie) {
+        env->CallVoidMethod(engineObj, onAuthRequired, jtype, jprompt, echo ? JNI_TRUE : JNI_FALSE, jcookie);
     }
-    env->DeleteLocalRef(jtype);
-    env->DeleteLocalRef(jprompt);
-    env->DeleteLocalRef(jcookie);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (jtype) env->DeleteLocalRef(jtype);
+    if (jprompt) env->DeleteLocalRef(jprompt);
+    if (jcookie) env->DeleteLocalRef(jcookie);
 }
 
 void TunnelCallbacks::connectionInfoUpdated(const std::string& serverHost, const std::string& serverPort,
@@ -316,31 +414,28 @@ void TunnelCallbacks::connectionInfoUpdated(const std::string& serverHost, const
                                             const std::string& clientIp, const std::string& tunName) {
     JNIEnv* env = getEnv();
     if (!env || !engineObj || !onConnectionInfo) return;
-    jstring jHost = env->NewStringUTF(serverHost.c_str());
-    jstring jPort = env->NewStringUTF(serverPort.c_str());
-    jstring jProto = env->NewStringUTF(serverProto.c_str());
-    jstring jSip = env->NewStringUTF(serverIp.c_str());
-    jstring jV4 = env->NewStringUTF(vpnIp4.c_str());
-    jstring jV6 = env->NewStringUTF(vpnIp6.c_str());
-    jstring jGw4 = env->NewStringUTF(gw4.c_str());
-    jstring jGw6 = env->NewStringUTF(gw6.c_str());
-    jstring jCip = env->NewStringUTF(clientIp.c_str());
-    jstring jTun = env->NewStringUTF(tunName.c_str());
-    env->CallVoidMethod(engineObj, onConnectionInfo,
-                        jHost, jPort, jProto, jSip, jV4, jV6, jGw4, jGw6, jCip, jTun);
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
+    const char* raw[10] = {
+        serverHost.c_str(), serverPort.c_str(), serverProto.c_str(), serverIp.c_str(),
+        vpnIp4.c_str(), vpnIp6.c_str(), gw4.c_str(), gw6.c_str(), clientIp.c_str(), tunName.c_str()
+    };
+    jstring js[10] = {};
+    bool ok = true;
+    for (int i = 0; i < 10; ++i) {
+        js[i] = env->NewStringUTF(raw[i]);
+        if (!js[i]) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            ok = false;
+            break;
+        }
     }
-    env->DeleteLocalRef(jHost);
-    env->DeleteLocalRef(jPort);
-    env->DeleteLocalRef(jProto);
-    env->DeleteLocalRef(jSip);
-    env->DeleteLocalRef(jV4);
-    env->DeleteLocalRef(jV6);
-    env->DeleteLocalRef(jGw4);
-    env->DeleteLocalRef(jGw6);
-    env->DeleteLocalRef(jCip);
-    env->DeleteLocalRef(jTun);
+    if (ok) {
+        env->CallVoidMethod(engineObj, onConnectionInfo,
+                            js[0], js[1], js[2], js[3], js[4], js[5], js[6], js[7], js[8], js[9]);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    for (int i = 0; i < 10; ++i) {
+        if (js[i]) env->DeleteLocalRef(js[i]);
+    }
 }
 
 /* ============================================================
@@ -371,24 +466,33 @@ bool TunnelEngine::initialize(JNIEnv* env, jobject engineObj) {
         callbacks.engineObj = nullptr;
         return false;
     }
-    callbacks.onVpnStateChanged = env->GetMethodID(cls, "onVpnStateChanged", "(ILjava/lang/String;)V");
-    callbacks.onTunnelConnected = env->GetMethodID(cls, "onTunnelConnected", "(I)V");
-    callbacks.onTunnelDataReceived = env->GetMethodID(cls, "onTunnelDataReceived", "(I[BII)V");
-    callbacks.onTunnelUdpDataReceived = env->GetMethodID(cls, "onTunnelUdpDataReceived", "(ILjava/lang/String;I[BII)V");
-    callbacks.onTunnelConnectionClosed = env->GetMethodID(cls, "onTunnelConnectionClosed", "(ILjava/lang/String;)V");
-    callbacks.onStatsUpdated = env->GetMethodID(cls, "onStatsUpdated", "(JJ)V");
-    callbacks.onLog = env->GetMethodID(cls, "onLog", "(ILjava/lang/String;)V");
-    callbacks.onProtectSocket = env->GetMethodID(cls, "onProtectSocket", "(I)Z");
-    callbacks.onEstablishVpn = env->GetMethodID(cls, "onEstablishVpn", "(Ljava/lang/String;ILjava/lang/String;II[Ljava/lang/String;[Ljava/lang/String;ZZ[Ljava/lang/String;)I");
-    callbacks.onServerDnsPushed = env->GetMethodID(cls, "onServerDnsPushed", "([Ljava/lang/String;)V");
-    callbacks.onTunDnsQuery = env->GetMethodID(cls, "onTunDnsQuery", "([B)[B");
-    callbacks.onAuthRequired = env->GetMethodID(cls, "onAuthRequired", "(Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)V");
-    callbacks.onConnectionInfo = env->GetMethodID(cls, "onConnectionInfo", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+    auto resolveMethod = [env, cls](const char* name, const char* sig) -> jmethodID {
+        jmethodID mid = env->GetMethodID(cls, name, sig);
+        if (!mid || env->ExceptionCheck()) {
+            LOGE("Failed to resolve TunnelEngine.%s%s", name, sig);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return nullptr;
+        }
+        return mid;
+    };
+
+    callbacks.onVpnStateChanged = resolveMethod("onVpnStateChanged", "(ILjava/lang/String;)V");
+    callbacks.onTunnelConnected = callbacks.onVpnStateChanged ? resolveMethod("onTunnelConnected", "(IJ)V") : nullptr;
+    callbacks.onTunnelDataReceived = callbacks.onTunnelConnected ? resolveMethod("onTunnelDataReceived", "(IJ[BII)V") : nullptr;
+    callbacks.onTunnelUdpDataReceived = callbacks.onTunnelDataReceived ? resolveMethod("onTunnelUdpDataReceived", "(IJLjava/lang/String;I[BII)V") : nullptr;
+    callbacks.onTunnelConnectionClosed = callbacks.onTunnelUdpDataReceived ? resolveMethod("onTunnelConnectionClosed", "(IJLjava/lang/String;)V") : nullptr;
+    callbacks.onStatsUpdated = callbacks.onTunnelConnectionClosed ? resolveMethod("onStatsUpdated", "(JJ)V") : nullptr;
+    callbacks.onLog = callbacks.onStatsUpdated ? resolveMethod("onLog", "(ILjava/lang/String;)V") : nullptr;
+    callbacks.onProtectSocket = callbacks.onLog ? resolveMethod("onProtectSocket", "(I)Z") : nullptr;
+    callbacks.onEstablishVpn = callbacks.onProtectSocket ? resolveMethod("onEstablishVpn", "(Ljava/lang/String;ILjava/lang/String;II[Ljava/lang/String;[Ljava/lang/String;ZZ[Ljava/lang/String;)I") : nullptr;
+    callbacks.onServerDnsPushed = callbacks.onEstablishVpn ? resolveMethod("onServerDnsPushed", "([Ljava/lang/String;)V") : nullptr;
+    callbacks.onTunDnsQuery = callbacks.onServerDnsPushed ? resolveMethod("onTunDnsQuery", "([B)[B") : nullptr;
+    callbacks.onAuthRequired = callbacks.onTunDnsQuery ? resolveMethod("onAuthRequired", "(Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)V") : nullptr;
+    callbacks.onConnectionInfo = callbacks.onAuthRequired ? resolveMethod("onConnectionInfo", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V") : nullptr;
+    callbacks.onGetLocalSubnets = callbacks.onConnectionInfo ? resolveMethod("onGetLocalSubnets", "(Z)[Ljava/lang/String;") : nullptr;
     env->DeleteLocalRef(cls);
 
-    if (env->ExceptionCheck()) {
-        LOGE("Exception occurred while resolving TunnelEngine methods");
-        env->ExceptionClear();
+    if (!callbacks.onGetLocalSubnets) {
         env->DeleteGlobalRef(callbacks.engineObj);
         callbacks.engineObj = nullptr;
         return false;
@@ -413,21 +517,9 @@ int TunnelEngine::connect(const std::string& profile, const std::string& usernam
                           bool seamlessTunnel) {
     if (running.load()) {
         disconnect();
-    } else {
-        // Ensure stale socketpair/lwIP/connection state from an aborted eval/challenge is cleaned up
-        stopDnsShim();
-        stopLwip();
-        if (tunFd[0] >= 0) { close(tunFd[0]); tunFd[0] = -1; }
-        if (tunFd[1] >= 0) { close(tunFd[1]); tunFd[1] = -1; }
-        {
-            std::lock_guard<std::recursive_mutex> lock(connectionsMutex);
-            connections.clear();
-        }
-        bytesIn.store(0);
-        bytesOut.store(0);
     }
 
-    // Safely join any previous threads to prevent SIGABRT or deadlock
+    // Always join previous threads BEFORE tearing down socketpairs, lwIP, or connection maps
     auto currentId = std::this_thread::get_id();
     if (statsThread.joinable() && statsThread.get_id() != currentId) {
         try { statsThread.join(); } catch (...) {}
@@ -435,11 +527,16 @@ int TunnelEngine::connect(const std::string& profile, const std::string& usernam
     if (ovpnThread.joinable() && ovpnThread.get_id() != currentId) {
         try { ovpnThread.join(); } catch (...) {}
     }
-    // Second stop guarantees no shim/worker started by ovpn-worker right around disconnect survives
     stopDnsShim();
-    if (lwipThread.joinable() && lwipThread.get_id() != currentId) {
-        try { lwipThread.join(); } catch (...) {}
+    stopLwip();
+    if (tunFd[0] >= 0) { close(tunFd[0]); tunFd[0] = -1; }
+    if (tunFd[1] >= 0) { close(tunFd[1]); tunFd[1] = -1; }
+    {
+        std::lock_guard<std::recursive_mutex> lock(connectionsMutex);
+        connections.clear();
     }
+    bytesIn.store(0);
+    bytesOut.store(0);
 
     callbacks.stateChanged(1, "Initializing tunnel...");
     callbacks.log(3, "Starting OpenVPN connection...");
@@ -710,126 +807,75 @@ void TunnelEngine::onTunnelEstablished(const std::string& ip, int prefix, const 
 }
 
 namespace {
-    constexpr uint8_t kTunDnsInterceptIp[4] = {198, 18, 0, 53};
-    constexpr uint16_t kDnsPort = 53;
+    using omnia::dns_shim::isInterceptedDnsPacket;
+    using omnia::dns_shim::isInterceptedTcpDnsPacket;
+    using omnia::dns_shim::isPacketToInterceptIp;
+    using omnia::dns_shim::buildIpv4UdpReply;
+    using omnia::dns_shim::buildIpv4TcpRstReply;
+    using omnia::dns_shim::buildDnsErrorReply;
+    using omnia::dns_shim::kMaxIpv4UdpDnsPayload;
+
     constexpr size_t kDnsWorkerCount = 4;
     constexpr size_t kMaxQueuedTunDnsQueries = 32;
+    constexpr size_t kMaxShimQueuePackets = 256;
+    constexpr size_t kMaxShimQueueBytes = 1024 * 1024;
 
-    uint16_t computeIpv4Checksum(const uint8_t* hdr, size_t len) {
-        uint32_t sum = 0;
-        for (size_t i = 0; i + 1 < len; i += 2) {
-            sum += (static_cast<uint32_t>(hdr[i]) << 8) | hdr[i + 1];
+    void setNonBlocking(int fd) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         }
-        if (len & 1) {
-            sum += static_cast<uint32_t>(hdr[len - 1]) << 8;
-        }
-        while (sum >> 16) {
-            sum = (sum & 0xFFFF) + (sum >> 16);
-        }
-        return static_cast<uint16_t>(~sum);
     }
 
-    uint16_t computeIpv4UdpChecksum(const uint8_t* pkt, size_t ihl, size_t udpLen) {
-        uint32_t sum = 0;
-        // IPv4 pseudo-header: src IP (4), dst IP (4), zero + proto 17, UDP length (2)
-        for (size_t i = 12; i < 20; i += 2) {
-            sum += (static_cast<uint32_t>(pkt[i]) << 8) | pkt[i + 1];
-        }
-        sum += 17; // Protocol: UDP
-        sum += static_cast<uint32_t>(udpLen);
-
-        // UDP header + payload (checksum field at ihl+6..ihl+7 must be 0)
-        const uint8_t* udp = pkt + ihl;
-        for (size_t i = 0; i + 1 < udpLen; i += 2) {
-            sum += (static_cast<uint32_t>(udp[i]) << 8) | udp[i + 1];
-        }
-        if (udpLen & 1) {
-            sum += static_cast<uint32_t>(udp[udpLen - 1]) << 8;
-        }
-        while (sum >> 16) {
-            sum = (sum & 0xFFFF) + (sum >> 16);
-        }
-        uint16_t result = static_cast<uint16_t>(~sum);
-        // RFC 768: 0x0000 means "no checksum"; transmit 0xFFFF instead
-        return result == 0 ? 0xFFFF : result;
-    }
-
-    void writeTunPacket(int fd, const uint8_t* data, size_t len, const char* label) {
+    // Returns: 1 = written, 0 = would block (EAGAIN/EWOULDBLOCK), -1 = fatal error
+    int tryWritePacket(int fd, const uint8_t* data, size_t len, bool isSocket, const char* label) {
         ssize_t written;
         do {
-            written = write(fd, data, len);
+            written = isSocket
+                ? send(fd, data, len, MSG_NOSIGNAL)
+                : write(fd, data, len);
         } while (written < 0 && errno == EINTR);
         if (written < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
             LOGE("TUN DNS shim write failed (%s, len=%zu): %s (errno=%d)",
                  label, len, strerror(errno), errno);
-        } else if (static_cast<size_t>(written) != len) {
+            return -1;
+        }
+        if (static_cast<size_t>(written) != len) {
             __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
                                 "TUN DNS shim partial write (%s): %zd/%zu bytes",
                                 label, written, len);
         }
+        return 1;
     }
+}
 
-    bool isInterceptedDnsPacket(const uint8_t* pkt, ssize_t len, size_t& payloadOffset, size_t& payloadLen) {
-        if (len < 28) return false;
-        uint8_t version = pkt[0] >> 4;
-        if (version != 4) return false;
-        size_t ihl = (pkt[0] & 0x0F) * 4;
-        if (ihl < 20 || len < static_cast<ssize_t>(ihl + 8)) return false;
-        if ((pkt[6] & 0x3F) != 0 || pkt[7] != 0) return false; // Ignore IPv4 fragments (MF or offset)
-        if (pkt[9] != 17) return false; // UDP
-        if (memcmp(pkt + 16, kTunDnsInterceptIp, 4) != 0) return false;
-        uint16_t dstPort = (static_cast<uint16_t>(pkt[ihl + 2]) << 8) | pkt[ihl + 3];
-        if (dstPort != kDnsPort) return false;
-        uint16_t udpLen = (static_cast<uint16_t>(pkt[ihl + 4]) << 8) | pkt[ihl + 5];
-        if (udpLen < 8 || static_cast<ssize_t>(ihl + udpLen) > len) return false;
-        payloadOffset = ihl + 8;
-        payloadLen = udpLen - 8;
-        return payloadLen >= 12;
+bool TunnelEngine::enqueueShimToReal(int expectedRealFd, std::vector<uint8_t> pkt, bool notifyWakeFd) {
+    if (pkt.empty()) return false;
+    int wakeFd = -1;
+    {
+        std::lock_guard<std::mutex> lock(shimOutMutex);
+        if (!dnsShimRunning.load() || tunRealFd.load() != expectedRealFd) {
+            return false;
+        }
+        if (shimToRealQueue.size() >= kMaxShimQueuePackets ||
+            pkt.size() > kMaxShimQueueBytes - std::min(shimToRealBytes, kMaxShimQueueBytes)) {
+            __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
+                                "TUN DNS shim reply queue full; dropping packet (len=%zu)", pkt.size());
+            return false;
+        }
+        shimToRealBytes += pkt.size();
+        shimToRealQueue.push_back(std::move(pkt));
+        if (notifyWakeFd) {
+            wakeFd = dnsShimWakeFd;
+        }
     }
-
-    std::vector<uint8_t> buildIpv4UdpReply(const std::vector<uint8_t>& reqPkt,
-                                           const std::vector<uint8_t>& dnsResp) {
-        size_t ihl = 20;
-        uint16_t reqIhl = (reqPkt[0] & 0x0F) * 4;
-        uint16_t srcPort = (static_cast<uint16_t>(reqPkt[reqIhl]) << 8) | reqPkt[reqIhl + 1];
-        uint16_t dstPort = (static_cast<uint16_t>(reqPkt[reqIhl + 2]) << 8) | reqPkt[reqIhl + 3];
-        size_t udpLen = 8 + dnsResp.size();
-        size_t totalLen = ihl + udpLen;
-        if (totalLen > 65535) return {};
-
-        std::vector<uint8_t> out(totalLen, 0);
-        // IPv4 header
-        out[0] = 0x45; // v4, IHL=5 (20 bytes)
-        out[1] = 0x00;
-        out[2] = static_cast<uint8_t>((totalLen >> 8) & 0xFF);
-        out[3] = static_cast<uint8_t>(totalLen & 0xFF);
-        out[4] = 0; out[5] = 0; // Identification
-        out[6] = 0; out[7] = 0; // Flags/Fragment
-        out[8] = 64;            // TTL
-        out[9] = 17;            // Protocol: UDP
-        out[10] = 0; out[11] = 0; // Checksum placeholder
-        memcpy(out.data() + 12, reqPkt.data() + 16, 4); // Src = original dst
-        memcpy(out.data() + 16, reqPkt.data() + 12, 4); // Dst = original src
-        uint16_t ipSum = computeIpv4Checksum(out.data(), ihl);
-        out[10] = static_cast<uint8_t>((ipSum >> 8) & 0xFF);
-        out[11] = static_cast<uint8_t>(ipSum & 0xFF);
-
-        // UDP header with RFC 768 pseudo-header checksum (never transmit 0)
-        out[20] = static_cast<uint8_t>((dstPort >> 8) & 0xFF);
-        out[21] = static_cast<uint8_t>(dstPort & 0xFF);
-        out[22] = static_cast<uint8_t>((srcPort >> 8) & 0xFF);
-        out[23] = static_cast<uint8_t>(srcPort & 0xFF);
-        out[24] = static_cast<uint8_t>((udpLen >> 8) & 0xFF);
-        out[25] = static_cast<uint8_t>(udpLen & 0xFF);
-        out[26] = 0; out[27] = 0;
-
-        memcpy(out.data() + 28, dnsResp.data(), dnsResp.size());
-
-        uint16_t udpSum = computeIpv4UdpChecksum(out.data(), ihl, udpLen);
-        out[26] = static_cast<uint8_t>((udpSum >> 8) & 0xFF);
-        out[27] = static_cast<uint8_t>(udpSum & 0xFF);
-        return out;
+    if (wakeFd >= 0) {
+        uint64_t one = 1;
+        ssize_t ignored = write(wakeFd, &one, sizeof(one));
+        (void)ignored;
     }
+    return true;
 }
 
 int TunnelEngine::wrapTunFdForDnsIntercept(int realTunFd) {
@@ -843,6 +889,7 @@ int TunnelEngine::wrapTunFdForDnsIntercept(int realTunFd) {
 
     int dupCoreFd = -1;
     int shimSideFd = -1;
+    int wakeFd = -1;
     {
         std::lock_guard<std::mutex> lock(dnsShimMutex);
         if (socketpair(AF_UNIX, SOCK_DGRAM, 0, dnsShimFd) < 0) {
@@ -856,29 +903,68 @@ int TunnelEngine::wrapTunFdForDnsIntercept(int realTunFd) {
         setsockopt(dnsShimFd[1], SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
         setsockopt(dnsShimFd[1], SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
 
-        dupCoreFd = dup(dnsShimFd[0]);
-        if (dupCoreFd < 0) {
-            LOGE("Failed to dup DNS shim core fd: %s", strerror(errno));
+        // Non-blocking on shim side and real tun fd prevents mutual deadlock with ovpn-worker
+        setNonBlocking(dnsShimFd[1]);
+        setNonBlocking(realTunFd);
+
+        wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wakeFd < 0) {
+            LOGE("Failed to create DNS shim eventfd: %s", strerror(errno));
             close(dnsShimFd[0]); dnsShimFd[0] = -1;
             close(dnsShimFd[1]); dnsShimFd[1] = -1;
             return realTunFd;
         }
 
+        dupCoreFd = dup(dnsShimFd[0]);
+        if (dupCoreFd < 0) {
+            LOGE("Failed to dup DNS shim core fd: %s", strerror(errno));
+            close(wakeFd);
+            close(dnsShimFd[0]); dnsShimFd[0] = -1;
+            close(dnsShimFd[1]); dnsShimFd[1] = -1;
+            return realTunFd;
+        }
+
+        dnsShimWakeFd = wakeFd;
         tunRealFd.store(realTunFd);
         dnsShimRunning.store(true);
         {
             std::lock_guard<std::mutex> qlock(dnsQueueMutex);
             dnsJobQueue.clear();
         }
+        {
+            std::lock_guard<std::mutex> slock(shimOutMutex);
+            shimToRealQueue.clear();
+            shimToRealBytes = 0;
+        }
         dnsWorkerThreads.reserve(kDnsWorkerCount);
         for (size_t i = 0; i < kDnsWorkerCount; ++i) {
             dnsWorkerThreads.emplace_back(&TunnelEngine::dnsWorkerLoop, this);
         }
         shimSideFd = dnsShimFd[1];
-        dnsShimThread = std::thread(&TunnelEngine::dnsShimLoop, this, realTunFd, shimSideFd);
+        dnsShimThread = std::thread(&TunnelEngine::dnsShimLoop, this, realTunFd, shimSideFd, wakeFd);
     }
     LOGI("TUN DNS interception shim started (realFd=%d, coreFd=%d)", realTunFd, dupCoreFd);
     return dupCoreFd;
+}
+
+void TunnelEngine::shutdownDnsShimSockets() {
+    {
+        std::lock_guard<std::mutex> qlock(dnsQueueMutex);
+        dnsShimRunning.store(false);
+    }
+    int wakeFd = -1;
+    {
+        std::lock_guard<std::mutex> lock(dnsShimMutex);
+        if (dnsShimFd[0] >= 0) shutdown(dnsShimFd[0], SHUT_RDWR);
+        if (dnsShimFd[1] >= 0) shutdown(dnsShimFd[1], SHUT_RDWR);
+        wakeFd = dnsShimWakeFd;
+    }
+    dnsQueueCv.notify_all();
+    if (wakeFd >= 0) {
+        uint64_t one = 1;
+        ssize_t ignored = write(wakeFd, &one, sizeof(one));
+        (void)ignored;
+    }
 }
 
 void TunnelEngine::stopDnsShim() {
@@ -892,16 +978,15 @@ void TunnelEngine::stopDnsShimLocked() {
         std::lock_guard<std::mutex> qlock(dnsQueueMutex);
         dnsShimRunning.store(false);
     }
-    int fd0 = -1, fd1 = -1;
     int oldRealFd = -1;
+    int wakeFd = -1;
     std::thread shimToJoin;
     std::vector<std::thread> workersToJoin;
     {
         std::lock_guard<std::mutex> lock(dnsShimMutex);
-        fd0 = dnsShimFd[0];
-        fd1 = dnsShimFd[1];
-        if (fd0 >= 0) shutdown(fd0, SHUT_RDWR);
-        if (fd1 >= 0) shutdown(fd1, SHUT_RDWR);
+        if (dnsShimFd[0] >= 0) shutdown(dnsShimFd[0], SHUT_RDWR);
+        if (dnsShimFd[1] >= 0) shutdown(dnsShimFd[1], SHUT_RDWR);
+        wakeFd = dnsShimWakeFd;
         if (dnsShimThread.joinable() && dnsShimThread.get_id() != std::this_thread::get_id()) {
             shimToJoin = std::move(dnsShimThread);
         }
@@ -910,6 +995,11 @@ void TunnelEngine::stopDnsShimLocked() {
         oldRealFd = tunRealFd.exchange(-1);
     }
     dnsQueueCv.notify_all();
+    if (wakeFd >= 0) {
+        uint64_t one = 1;
+        ssize_t ignored = write(wakeFd, &one, sizeof(one));
+        (void)ignored;
+    }
     if (shimToJoin.joinable()) {
         try { shimToJoin.join(); } catch (...) {}
     }
@@ -922,9 +1012,15 @@ void TunnelEngine::stopDnsShimLocked() {
         std::lock_guard<std::mutex> qlock(dnsQueueMutex);
         dnsJobQueue.clear();
     }
+    {
+        std::lock_guard<std::mutex> slock(shimOutMutex);
+        shimToRealQueue.clear();
+        shimToRealBytes = 0;
+    }
     std::lock_guard<std::mutex> lock(dnsShimMutex);
     if (dnsShimFd[0] >= 0) { close(dnsShimFd[0]); dnsShimFd[0] = -1; }
     if (dnsShimFd[1] >= 0) { close(dnsShimFd[1]); dnsShimFd[1] = -1; }
+    if (dnsShimWakeFd >= 0) { close(dnsShimWakeFd); dnsShimWakeFd = -1; }
     // Close the duplicated tun0 fd that OpenVPN 3 Core never received (ownership transferred to shim)
     if (oldRealFd >= 0) { close(oldRealFd); }
 }
@@ -954,97 +1050,188 @@ void TunnelEngine::handleInterceptedDnsPacket(const std::vector<uint8_t>& packet
     if (!isInterceptedDnsPacket(packet.data(), static_cast<ssize_t>(packet.size()), payloadOffset, payloadLen)) {
         return;
     }
-    auto resp = callbacks.tunDnsQuery(packet.data() + payloadOffset, static_cast<int>(payloadLen));
-    if (resp.empty()) {
-        __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
-                            "TUN DNS query returned empty response (queryLen=%zu)", payloadLen);
-        return;
-    }
+    const uint8_t* queryPtr = packet.data() + payloadOffset;
+    auto resp = callbacks.tunDnsQuery(queryPtr, static_cast<int>(payloadLen));
     if (!dnsShimRunning.load()) return;
 
-    auto replyPkt = buildIpv4UdpReply(packet, resp);
-    if (replyPkt.empty() || !dnsShimRunning.load()) return;
-
-    std::lock_guard<std::mutex> wlock(tunWriteMutex);
-    if (dnsShimRunning.load() && tunRealFd.load() == realFd) {
-        writeTunPacket(realFd, replyPkt.data(), replyPkt.size(), "dns-reply");
+    if (resp.empty()) {
+        __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
+                            "TUN DNS query returned empty response (queryLen=%zu); replying SERVFAIL", payloadLen);
+        resp = buildDnsErrorReply(queryPtr, payloadLen, 2, false);
+    } else if (resp.size() > kMaxIpv4UdpDnsPayload) {
+        __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
+                            "TUN DNS reply exceeds IPv4 UDP limit (%zu > %zu); replying TC=1",
+                            resp.size(), kMaxIpv4UdpDnsPayload);
+        resp = buildDnsErrorReply(queryPtr, payloadLen, 0, true);
     }
+    if (resp.empty()) return;
+
+    auto replyPkt = buildIpv4UdpReply(packet, resp);
+    if (replyPkt.empty()) return;
+    enqueueShimToReal(realFd, std::move(replyPkt), true);
 }
 
-void TunnelEngine::dnsShimLoop(int realFd, int shimFd) {
+void TunnelEngine::dnsShimLoop(int realFd, int shimFd, int wakeFd) {
     pthread_setname_np(pthread_self(), "ovpn-dns-shim");
     std::vector<uint8_t> buf(65536);
-    struct pollfd pfds[2];
-    pfds[0].fd = realFd;
-    pfds[0].events = POLLIN;
-    pfds[1].fd = shimFd;
-    pfds[1].events = POLLIN;
+    std::deque<std::vector<uint8_t>> realToShimQueue;
+    size_t realToShimBytes = 0;
 
+    auto flushRealToShim = [&]() -> bool {
+        while (!realToShimQueue.empty()) {
+            const auto& front = realToShimQueue.front();
+            int res = tryWritePacket(shimFd, front.data(), front.size(), true, "real->core");
+            if (res == 0) return true; // Backpressure; wait for POLLOUT
+            if (res < 0) return false;
+            realToShimBytes -= front.size();
+            realToShimQueue.pop_front();
+        }
+        return true;
+    };
+
+    auto flushShimToReal = [&]() -> bool {
+        while (true) {
+            std::vector<uint8_t> pkt;
+            {
+                std::lock_guard<std::mutex> lock(shimOutMutex);
+                if (shimToRealQueue.empty()) return true;
+                pkt = std::move(shimToRealQueue.front());
+                shimToRealBytes -= pkt.size();
+                shimToRealQueue.pop_front();
+            }
+            int res = tryWritePacket(realFd, pkt.data(), pkt.size(), false, "core/dns->real");
+            if (res == 0) {
+                std::lock_guard<std::mutex> lock(shimOutMutex);
+                shimToRealBytes += pkt.size();
+                shimToRealQueue.push_front(std::move(pkt));
+                return true; // Backpressure; wait for POLLOUT
+            }
+            if (res < 0) return false;
+        }
+    };
+
+    struct pollfd pfds[3];
     while (dnsShimRunning.load() && running.load()) {
+        bool wantRealOut = false;
+        {
+            std::lock_guard<std::mutex> lock(shimOutMutex);
+            wantRealOut = !shimToRealQueue.empty();
+        }
+        bool wantShimOut = !realToShimQueue.empty();
+
+        pfds[0].fd = realFd;
+        pfds[0].events = static_cast<short>(POLLIN | (wantRealOut ? POLLOUT : 0));
         pfds[0].revents = 0;
+        pfds[1].fd = shimFd;
+        pfds[1].events = static_cast<short>(POLLIN | (wantShimOut ? POLLOUT : 0));
         pfds[1].revents = 0;
-        int ret = poll(pfds, 2, 50);
+        pfds[2].fd = wakeFd;
+        pfds[2].events = POLLIN;
+        pfds[2].revents = 0;
+
+        int ret = poll(pfds, 3, 50);
         if (ret < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (ret == 0) continue;
 
-        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
-            if (pfds[0].revents & (POLLERR | POLLHUP)) {
-                if (dnsShimRunning.load() && running.load()) {
-                    __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
-                                        "TUN DNS shim realFd poll event=0x%x; exiting", pfds[0].revents);
-                }
-                break;
-            }
-            ssize_t n = read(realFd, buf.data(), buf.size());
-            if (n > 0) {
-                size_t payloadOff = 0, payloadLen = 0;
-                if (isInterceptedDnsPacket(buf.data(), n, payloadOff, payloadLen)) {
-                    std::vector<uint8_t> pktCopy(buf.begin(), buf.begin() + n);
-                    {
-                        std::lock_guard<std::mutex> qlock(dnsQueueMutex);
-                        if (dnsJobQueue.size() < kMaxQueuedTunDnsQueries) {
-                            dnsJobQueue.emplace_back(realFd, std::move(pktCopy));
+        if (pfds[2].revents & POLLIN) {
+            uint64_t val = 0;
+            while (read(wakeFd, &val, sizeof(val)) > 0) {}
+        }
+
+        bool realClosed = false;
+        if (pfds[0].revents & POLLIN) {
+            for (int i = 0; i < 32; ++i) {
+                ssize_t n = read(realFd, buf.data(), buf.size());
+                if (n > 0) {
+                    size_t payloadOff = 0, payloadLen = 0;
+                    if (isInterceptedDnsPacket(buf.data(), n, payloadOff, payloadLen)) {
+                        std::vector<uint8_t> pktCopy(buf.begin(), buf.begin() + n);
+                        bool enqueued = false;
+                        {
+                            std::lock_guard<std::mutex> qlock(dnsQueueMutex);
+                            if (dnsJobQueue.size() < kMaxQueuedTunDnsQueries) {
+                                dnsJobQueue.emplace_back(realFd, std::move(pktCopy));
+                                enqueued = true;
+                            }
+                        }
+                        if (enqueued) {
+                            dnsQueueCv.notify_one();
                         } else {
                             __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
-                                                "TUN DNS query queue full (%zu); dropping packet",
+                                                "TUN DNS query queue full (%zu); replying SERVFAIL",
                                                 kMaxQueuedTunDnsQueries);
+                            auto sf = buildDnsErrorReply(buf.data() + payloadOff, payloadLen, 2, false);
+                            auto sfPkt = buildIpv4UdpReply(std::vector<uint8_t>(buf.begin(), buf.begin() + n), sf);
+                            enqueueShimToReal(realFd, std::move(sfPkt), false);
                         }
+                    } else if (isInterceptedTcpDnsPacket(buf.data(), n)) {
+                        // TCP/53 to 198.18.0.53 cannot be routed into the VPN tunnel; fail fast with TCP RST
+                        auto rst = buildIpv4TcpRstReply(std::vector<uint8_t>(buf.begin(), buf.begin() + n));
+                        if (!rst.empty()) {
+                            enqueueShimToReal(realFd, std::move(rst), false);
+                        }
+                    } else if (isPacketToInterceptIp(buf.data(), n)) {
+                        // Drop fragmented or non-DNS packets targeting RFC 2544 intercept IP so nothing leaks
+                        LOGD("Dropping non-intercepted packet targeting 198.18.0.53 (len=%zd)", n);
+                    } else if (realToShimQueue.size() < kMaxShimQueuePackets &&
+                               static_cast<size_t>(n) <= kMaxShimQueueBytes - std::min(realToShimBytes, kMaxShimQueueBytes)) {
+                        realToShimBytes += static_cast<size_t>(n);
+                        realToShimQueue.emplace_back(buf.begin(), buf.begin() + n);
                     }
-                    dnsQueueCv.notify_one();
+                } else if (n == 0) {
+                    realClosed = true;
+                    break;
                 } else {
-                    writeTunPacket(shimFd, buf.data(), static_cast<size_t>(n), "real->core");
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    if (dnsShimRunning.load() && running.load()) {
+                        LOGE("TUN DNS shim read(realFd) failed: %s (errno=%d)", strerror(errno), errno);
+                    }
+                    realClosed = true;
+                    break;
                 }
-            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                if (dnsShimRunning.load() && running.load()) {
-                    LOGE("TUN DNS shim read(realFd) failed: %s (errno=%d)", strerror(errno), errno);
-                }
-                break;
             }
         }
 
-        if (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) {
-            if (pfds[1].revents & (POLLERR | POLLHUP)) {
-                if (dnsShimRunning.load() && running.load()) {
-                    __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
-                                        "TUN DNS shim shimFd poll event=0x%x; exiting", pfds[1].revents);
+        bool shimClosed = false;
+        if (pfds[1].revents & POLLIN) {
+            for (int i = 0; i < 32; ++i) {
+                ssize_t n = read(shimFd, buf.data(), buf.size());
+                if (n > 0) {
+                    enqueueShimToReal(realFd, std::vector<uint8_t>(buf.begin(), buf.begin() + n), false);
+                } else if (n == 0) {
+                    shimClosed = true;
+                    break;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    if (dnsShimRunning.load() && running.load()) {
+                        LOGE("TUN DNS shim read(shimFd) failed: %s (errno=%d)", strerror(errno), errno);
+                    }
+                    shimClosed = true;
+                    break;
                 }
-                break;
             }
-            ssize_t n = read(shimFd, buf.data(), buf.size());
-            if (n > 0) {
-                std::lock_guard<std::mutex> wlock(tunWriteMutex);
-                if (dnsShimRunning.load() && tunRealFd.load() == realFd) {
-                    writeTunPacket(realFd, buf.data(), static_cast<size_t>(n), "core->real");
-                }
-            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                if (dnsShimRunning.load() && running.load()) {
-                    LOGE("TUN DNS shim read(shimFd) failed: %s (errno=%d)", strerror(errno), errno);
-                }
-                break;
+        }
+
+        // Attempt immediate non-blocking flush of both directions after draining POLLIN
+        if (!flushRealToShim() || !flushShimToReal()) {
+            break;
+        }
+
+        // Check POLLERR | POLLHUP only AFTER draining any final buffered POLLIN packets
+        if (realClosed || shimClosed ||
+            (pfds[0].revents & (POLLERR | POLLHUP)) ||
+            (pfds[1].revents & (POLLERR | POLLHUP))) {
+            if (dnsShimRunning.load() && running.load()) {
+                __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
+                                    "TUN DNS shim exiting (realRev=0x%x, shimRev=0x%x)",
+                                    pfds[0].revents, pfds[1].revents);
             }
+            break;
         }
     }
     LOGI("TUN DNS interception shim exited");
@@ -1069,18 +1256,17 @@ void TunnelEngine::disconnect() {
         shutdown(tunFd[1], SHUT_RDWR);
     }
 
-    /* 2. Stop TUN DNS shim (if active) and OpenVPN client session */
-    stopDnsShim();
+    /* 2. Signal OpenVPN client & shim sockets to stop, join OpenVPN before closing tun fds */
     {
         std::lock_guard<std::mutex> lock(ovpnClientMutex);
         if (ovpnClient) {
             try { ovpnClient->stop(); } catch (...) {}
         }
     }
+    shutdownDnsShimSockets();
     if (ovpnThread.joinable() && ovpnThread.get_id() != currentId) {
         try { ovpnThread.join(); } catch (...) {}
     }
-    // Second stop guarantees no shim/worker started by ovpn-worker right around disconnect survives
     stopDnsShim();
     {
         std::lock_guard<std::mutex> lock(ovpnClientMutex);
@@ -1357,38 +1543,64 @@ std::shared_ptr<TunnelConnection> TunnelEngine::getConnection(int connId) {
     return nullptr;
 }
 
+void TunnelEngine::cancelPendingDns() {
+    if (lwipTunnel) {
+        lwipTunnel->cancelPendingDns();
+    }
+}
+
 void TunnelEngine::onLwipConnected(int connId) {
     auto conn = getConnection(connId);
     if (conn) {
         conn->connected.store(true);
-        callbacks.tunnelConnected(connId);
+        callbacks.tunnelConnected(connId, conn->callbackId);
     }
 }
 
 void TunnelEngine::onLwipDataReceived(int connId, const uint8_t* data, int length) {
     bytesIn.fetch_add(length);
-    callbacks.tunnelDataReceived(connId, data, length);
+    auto conn = getConnection(connId);
+    if (conn) {
+        callbacks.tunnelDataReceived(connId, conn->callbackId, data, length);
+    }
 }
 
 void TunnelEngine::onLwipUdpReceived(int connId, const std::string& remoteHost, int remotePort, const uint8_t* data, int length) {
     bytesIn.fetch_add(length);
-    callbacks.tunnelUdpDataReceived(connId, remoteHost, remotePort, data, length);
+    auto conn = getConnection(connId);
+    if (conn) {
+        callbacks.tunnelUdpDataReceived(connId, conn->callbackId, remoteHost, remotePort, data, length);
+    }
 }
 
 void TunnelEngine::onLwipConnectionClosed(int connId, const std::string& reason) {
-    callbacks.tunnelConnectionClosed(connId, reason);
+    long cbId = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(connectionsMutex);
+        auto it = connections.find(connId);
+        if (it != connections.end() && it->second) {
+            cbId = it->second->callbackId;
+        }
         connections.erase(connId);
+    }
+    if (cbId != 0) {
+        callbacks.tunnelConnectionClosed(connId, cbId, reason);
     }
 }
 
 void TunnelEngine::onLwipError(int connId, const std::string& error) {
     LOGE("lwIP error on connection %d: %s", connId, error.c_str());
-    callbacks.tunnelConnectionClosed(connId, error);
+    long cbId = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(connectionsMutex);
+        auto it = connections.find(connId);
+        if (it != connections.end() && it->second) {
+            cbId = it->second->callbackId;
+        }
         connections.erase(connId);
+    }
+    if (cbId != 0) {
+        callbacks.tunnelConnectionClosed(connId, cbId, error);
     }
 }
 
@@ -1414,7 +1626,8 @@ void TunnelEngine::startLwip() {
 }
 
 void TunnelEngine::stopLwip() {
-    if (lwipThread.joinable()) {
+    auto currentId = std::this_thread::get_id();
+    if (lwipThread.joinable() && lwipThread.get_id() != currentId) {
         try { lwipThread.join(); } catch (...) {}
     }
     if (lwipTunnel) {

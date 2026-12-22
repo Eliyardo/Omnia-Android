@@ -30,6 +30,7 @@ public:
                                int metric, bool ipv6) override;
     bool tun_builder_exclude_route(const std::string& address, int prefix_length,
                                    int metric, bool ipv6) override;
+    std::vector<std::string> tun_builder_get_local_networks(bool ipv6) override;
     bool tun_builder_set_dns_options(const openvpn::DnsOptions& dns) override;
     bool tun_builder_set_mtu(int mtu) override;
     bool tun_builder_set_session_name(const std::string& name) override;
@@ -62,6 +63,7 @@ private:
     std::string m_assignedIpv6;
     int m_prefixLengthIpv6 = 0;
     std::string m_gateway;
+    std::string m_gatewayIpv6;
     std::vector<std::string> m_dnsServers;
     std::vector<std::string> m_routes;
     std::vector<std::string> m_excludedRoutes;

@@ -3,7 +3,7 @@ package com.eliyardo.omnia.proxy
 import com.eliyardo.omnia.tunnel.TunnelEngine
 import org.junit.Assert.*
 import org.junit.Test
-import java.net.URI
+import java.io.ByteArrayInputStream
 import java.util.Base64
 
 class HttpProxyProtocolTest {
@@ -12,113 +12,88 @@ class HttpProxyProtocolTest {
 
     @Test
     fun testConnectRequestParsing() {
-        val request = "CONNECT target.example.com:443 HTTP/1.1\r\nHost: target.example.com:443\r\nUser-Agent: test\r\n\r\n"
-        val lines = request.split("\r\n")
-        val requestLine = lines[0]
-        val parts = requestLine.split(" ")
-
-        assertEquals(3, parts.size)
-        assertEquals("CONNECT", parts[0].uppercase())
-
-        val target = parts[1]
-        val colonIndex = target.lastIndexOf(':')
-        assertTrue("Port separator should be present", colonIndex > 0)
-
-        val host = target.substring(0, colonIndex)
-        val port = target.substring(colonIndex + 1).toInt()
-
-        assertEquals("target.example.com", host)
-        assertEquals(443, port)
+        val server = HttpProxyServer(tunnelEngine = engine)
+        assertEquals("target.example.com" to 443, server.parseConnectTarget("target.example.com:443"))
+        assertEquals("::1" to 443, server.parseConnectTarget("[::1]:443"))
+        assertNull(server.parseConnectTarget("[::1]junk:443"))
+        assertNull(server.parseConnectTarget(":443"))
+        assertNull(server.parseConnectTarget("example.com:0"))
+        assertNull(server.parseConnectTarget("example.com:70000"))
+        assertNull(server.parseConnectTarget("[::1]"))
     }
 
     @Test
     fun testHttpProxyAuthenticationSuccess() {
         val user = "proxyuser"
         val pass = "secret123"
-        val rawAuth = "$user:$pass"
-        val encoded = Base64.getEncoder().encodeToString(rawAuth.toByteArray())
-        val header = "Proxy-Authorization: Basic $encoded"
-
+        val encoded = Base64.getEncoder().encodeToString("$user:$pass".toByteArray())
         val server = HttpProxyServer(
             tunnelEngine = engine,
             authRequired = true,
             authUsername = user,
             authPassword = pass
         )
-
-        val isValid = server.validateAuth(header)
-        assertTrue("HttpProxyServer.validateAuth should accept matching credentials", isValid)
+        assertTrue(server.validateAuth("Proxy-Authorization: Basic $encoded"))
     }
 
     @Test
-    fun testHttpProxyAuthenticationFailure() {
-        val rawAuth = "wronguser:wrongpass"
-        val encoded = Base64.getEncoder().encodeToString(rawAuth.toByteArray())
-        val header = "Proxy-Authorization: Basic $encoded"
-
+    fun testHttpProxyAuthenticationFailureAndBlankPassword() {
+        val encoded = Base64.getEncoder().encodeToString("wronguser:wrongpass".toByteArray())
         val server = HttpProxyServer(
             tunnelEngine = engine,
             authRequired = true,
             authUsername = "proxyuser",
             authPassword = "secret123"
         )
+        assertFalse(server.validateAuth("Proxy-Authorization: Basic $encoded"))
 
-        val isValid = server.validateAuth(header)
-        assertFalse("HttpProxyServer.validateAuth should reject mismatched credentials", isValid)
+        val blankPassServer = HttpProxyServer(
+            tunnelEngine = engine,
+            authRequired = true,
+            authUsername = "proxyuser",
+            authPassword = "   "
+        )
+        val blankEncoded = Base64.getEncoder().encodeToString("proxyuser:   ".toByteArray())
+        assertFalse(blankPassServer.validateAuth("Proxy-Authorization: Basic $blankEncoded"))
     }
 
     @Test
-    fun testConnectResponseGeneration() {
-        val expected = "HTTP/1.1 200 Connection Established\r\n\r\n"
-        val statusLine = "HTTP/1.1 200 Connection Established\r\n\r\n"
-        assertEquals(expected, statusLine)
+    fun testAuthRequired407ResponseUsesProductionBuilder() {
+        val server = HttpProxyServer(tunnelEngine = engine)
+        val response = server.buildErrorResponse(
+            407,
+            "Proxy Authentication Required",
+            "Proxy-Authenticate: Basic realm=\"Omnia\"\r\n"
+        )
+        assertTrue(response.startsWith("HTTP/1.1 407 Proxy Authentication Required\r\n"))
+        assertTrue(response.contains("Proxy-Authenticate: Basic realm=\"Omnia\"\r\n"))
+        assertTrue(response.contains("Connection: close\r\n"))
     }
 
     @Test
-    fun testAuthRequired407Response() {
-        val code = 407
-        val message = "Proxy Authentication Required"
-        val body = "<html><body><h1>$code $message</h1></body></html>"
-        val response = "HTTP/1.1 $code $message\r\n" +
-                "Content-Type: text/html\r\n" +
-                "Content-Length: ${body.length}\r\n" +
-                "Connection: close\r\n" +
-                "Proxy-Authenticate: Basic realm=\"Omnia\"\r\n\r\n" +
-                body
-
-        assertTrue(response.contains("HTTP/1.1 407 Proxy Authentication Required"))
-        assertTrue(response.contains("Proxy-Authenticate: Basic realm=\"Omnia\""))
+    fun testReadHttpHeadersReadsCompleteRequestBlock() {
+        val server = HttpProxyServer(tunnelEngine = engine)
+        val raw = "CONNECT target.example.com:443 HTTP/1.1\r\nHost: target.example.com:443\r\n\r\nEXTRA"
+        val headers = server.readHttpHeaders(ByteArrayInputStream(raw.toByteArray(Charsets.US_ASCII)))
+        assertNotNull(headers)
+        assertEquals(
+            "CONNECT target.example.com:443 HTTP/1.1\r\nHost: target.example.com:443\r\n\r\n",
+            String(headers!!, Charsets.US_ASCII)
+        )
     }
 
     @Test
-    fun testPlainHttpRequestLineRewriting() {
-        val target = "http://example.org:8080/api/v1/data?query=test"
-        val uri = URI(target)
-
-        val host = uri.host
-        val port = uri.port
-        val relativePath = (uri.rawPath ?: "/") + (if (uri.rawQuery != null) "?${uri.rawQuery}" else "")
-
-        assertEquals("example.org", host)
-        assertEquals(8080, port)
-        assertEquals("/api/v1/data?query=test", relativePath)
-    }
-
-    @Test
-    fun testPlainHttpHeaderRewritingPlacesConnectionCloseInsideHeaders() {
-        val raw = "GET http://example.com/test HTTP/1.1\r\n" +
+    fun testPlainHttpHeaderRewritingUsesRequestLineVersionToken() {
+        val raw = "GET http://example.com/test HTTP/1.0 trailing\r\n" +
             "Host: example.com\r\n" +
             "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n" +
             "Proxy-Connection: keep-alive\r\n" +
             "Connection: keep-alive\r\n" +
             "User-Agent: OmniaTest/1.0\r\n" +
             "\r\n"
-        val lines = raw.split("\r\n")
         val server = HttpProxyServer(tunnelEngine = engine)
-
-        val rewritten = server.buildRewrittenPlainHttpRequest("GET", "/test", lines)
-
-        val expected = "GET /test HTTP/1.1\r\n" +
+        val rewritten = server.buildRewrittenPlainHttpRequest("GET", "/test", raw.split("\r\n"))
+        val expected = "GET /test HTTP/1.0\r\n" +
             "Host: example.com\r\n" +
             "User-Agent: OmniaTest/1.0\r\n" +
             "Connection: close\r\n" +

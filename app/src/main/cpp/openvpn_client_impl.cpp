@@ -5,6 +5,7 @@
 #include "openvpn_client_impl.h"
 #include "tunnel_engine.h"
 
+#include <openvpn/tun/builder/rgwflags.hpp>
 #include <android/log.h>
 #include <unistd.h>
 
@@ -29,6 +30,7 @@ bool OpenVpnClientImpl::tun_builder_new() {
     m_assignedIp.clear();
     m_assignedIpv6.clear();
     m_gateway.clear();
+    m_gatewayIpv6.clear();
     m_dnsServers.clear();
     m_routes.clear();
     m_excludedRoutes.clear();
@@ -58,6 +60,7 @@ bool OpenVpnClientImpl::tun_builder_add_address(const std::string& address, int 
     if (ipv6) {
         m_assignedIpv6 = address;
         m_prefixLengthIpv6 = prefix_length;
+        m_gatewayIpv6 = gateway;
     } else {
         m_assignedIp = address;
         m_prefixLength = prefix_length;
@@ -90,6 +93,13 @@ bool OpenVpnClientImpl::tun_builder_exclude_route(const std::string& address, in
     LOGD("tun_builder_exclude_route: %s/%d metric=%d ipv6=%d", address.c_str(), prefix_length, metric, ipv6);
     m_excludedRoutes.push_back(address + "/" + std::to_string(prefix_length));
     return true;
+}
+
+std::vector<std::string> OpenVpnClientImpl::tun_builder_get_local_networks(bool ipv6) {
+    if (!m_engine) return {};
+    auto all = m_engine->callbacks.getLocalSubnets(ipv6);
+    LOGD("tun_builder_get_local_networks(ipv6=%d): %zu subnets", ipv6 ? 1 : 0, all.size());
+    return all;
 }
 
 bool OpenVpnClientImpl::tun_builder_set_dns_options(const openvpn::DnsOptions& dns) {
@@ -147,6 +157,10 @@ int OpenVpnClientImpl::tun_builder_establish() {
     if (m_tunFd >= 0) {
         // Proxy Mode: Use socketpair endpoint
         int dupFd = dup(m_tunFd);
+        if (dupFd < 0) {
+            LOGE("tun_builder_establish [Proxy Mode]: dup(%d) failed", m_tunFd);
+            return -1;
+        }
         LOGI("tun_builder_establish [Proxy Mode]: dup(%d) = %d. IP=%s/%d GW=%s",
              m_tunFd, dupFd, m_assignedIp.c_str(), m_prefixLength, m_gateway.c_str());
 
@@ -161,14 +175,26 @@ int OpenVpnClientImpl::tun_builder_establish() {
 
         if (m_engine) {
             m_engine->callbacks.serverDnsPushed(m_dnsServers);
+            // Respect OpenVPN 3 EmulateExcludeRoutes: when set, OpenVPN 3 has already replaced
+            // 0.0.0.0/0 (or ::/0) with complement routes around net_gateway excludes.
+            const bool emulatedExcludes = (m_rerouteGwFlags & openvpn::RGWFlags::EmulateExcludeRoutes) != 0;
+            bool hasV4Route = false;
+            bool hasV6Route = false;
+            for (const auto& r : m_routes) {
+                if (r.find(':') != std::string::npos) hasV6Route = true;
+                else hasV4Route = true;
+            }
+            const bool effectiveRerouteV4 = m_rerouteGwIpv4 && !(emulatedExcludes && hasV4Route);
+            const bool effectiveRerouteV6 = m_rerouteGwIpv6 && !(emulatedExcludes && hasV6Route);
             int vpnFd = m_engine->callbacks.establishVpn(
                 m_assignedIp, m_prefixLength,
                 m_assignedIpv6, m_prefixLengthIpv6,
                 m_mtu, m_dnsServers, m_routes,
-                m_rerouteGwIpv4, m_rerouteGwIpv6, m_excludedRoutes
+                effectiveRerouteV4, effectiveRerouteV6, m_excludedRoutes
             );
-            LOGI("tun_builder_establish [TUN Mode]: Received vpnFd=%d (rerouteIpv4=%d, rerouteIpv6=%d, routes=%zu, excluded=%zu)",
-                 vpnFd, m_rerouteGwIpv4 ? 1 : 0, m_rerouteGwIpv6 ? 1 : 0, m_routes.size(), m_excludedRoutes.size());
+            LOGI("tun_builder_establish [TUN Mode]: Received vpnFd=%d (rerouteIpv4=%d, rerouteIpv6=%d, emulated=%d, routes=%zu, excluded=%zu)",
+                 vpnFd, effectiveRerouteV4 ? 1 : 0, effectiveRerouteV6 ? 1 : 0, emulatedExcludes ? 1 : 0,
+                 m_routes.size(), m_excludedRoutes.size());
             if (vpnFd >= 0 && m_engine->isDnsInterceptEnabled()) {
                 return m_engine->wrapTunFdForDnsIntercept(vpnFd);
             }

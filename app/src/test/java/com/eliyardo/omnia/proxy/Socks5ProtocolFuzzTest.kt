@@ -114,7 +114,7 @@ class Socks5ProtocolFuzzTest {
             try {
                 val req = server.readRequest(input)
                 if (req != null) {
-                    org.junit.Assert.assertTrue(req.destPort in 0..65535)
+                    org.junit.Assert.assertTrue(req.destPort in 1..65535)
                 }
             } catch (_: IOException) {
                 // Expected when stream truncates on socket read
@@ -133,6 +133,7 @@ class Socks5ProtocolFuzzTest {
             byteArrayOf(0x05, 0x01),
             byteArrayOf(0x05, 0x01, 0x00),
             byteArrayOf(0x05, 0x01, 0x00, 0x02), // Unsupported ATYP 0x02
+            byteArrayOf(0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0x00, 0x00), // Port 0 rejected
             byteArrayOf(0x05, 0x01, 0x00, 0x05), // Unsupported ATYP 0x05
             byteArrayOf(0x05, 0x01, 0x00, 0x01, 127, 0, 0), // Truncated IPv4 (3 bytes instead of 4)
             byteArrayOf(0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1), // Valid IPv4, missing port

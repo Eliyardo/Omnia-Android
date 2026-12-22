@@ -175,4 +175,19 @@ class DnsEndpointTest {
         assertNull(DnsEndpoint.parseBootstrapAuto("https://1.1.1.1/dns-query"))
         assertNull(DnsEndpoint.parseBootstrapAuto("dot://1.1.1.1"))
     }
+
+    @Test
+    fun parse_supportsPunycodeTldAndRejectsFragments() {
+        val idn = DnsEndpoint.parseAuto("tls://dns.xn--p1ai")
+        assertNotNull(idn)
+        assertEquals(DnsProtocol.DOT, idn!!.protocol)
+        assertEquals("dns.xn--p1ai", idn.host)
+
+        val dohQuery = DnsEndpoint.parseAuto("https://dns.quad9.net?dns=AAAB")
+        assertNotNull(dohQuery)
+        assertEquals("/dns-query?dns=AAAB", dohQuery!!.path)
+
+        assertNull(DnsEndpoint.parseAuto("https://dns.quad9.net/dns-query#frag"))
+        assertNull(DnsEndpoint.parseAuto("dot://dns.quad9.net#frag"))
+    }
 }

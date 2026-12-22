@@ -27,7 +27,8 @@ jobs:
 
       - name: Install Android NDK r27c
         run: |
-          sudo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          yes | sudo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          sudo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
 
       - name: Download and verify official OpenSSL source
         env:
@@ -50,7 +51,7 @@ jobs:
           OPENSSL_VER: ${{ inputs.openssl_version }}
         run: |
           set -euo pipefail
-          export ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
           export PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           OUT_ROOT="$PWD/dist/app/src/main/cpp/android_openssl/ssl_3"
           SRC_DIR="$PWD/openssl-${OPENSSL_VER}"
@@ -68,7 +69,7 @@ jobs:
             make -j"$(nproc)" build_libs
             cp libcrypto.a libssl.a "$OUT_ROOT/$ABI/"
             mkdir -p "$OUT_ROOT/$ABI/config_include/openssl"
-            cp -f "$BDIR/include/openssl/configuration.h" "$OUT_ROOT/$ABI/config_include/openssl/configuration.h"
+            cp -f "$BDIR/include/openssl/"*.h "$OUT_ROOT/$ABI/config_include/openssl/"
             popd >/dev/null
           }
 
@@ -79,8 +80,6 @@ jobs:
           rm -rf "$OUT_ROOT/include"
           mkdir -p "$OUT_ROOT/include/openssl"
           cp -f "$SRC_DIR/include/openssl/"*.h "$OUT_ROOT/include/openssl/"
-          cp -f "$PWD/build-arm64-v8a/include/openssl/"*.h "$OUT_ROOT/include/openssl/"
-          rm -f "$OUT_ROOT/include/openssl/configuration.h"
 
           pushd "$PWD/dist" >/dev/null
           sha256sum \
