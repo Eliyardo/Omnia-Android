@@ -97,16 +97,22 @@ class ConnectionSessionHolderTest {
         val latch = java.util.concurrent.CountDownLatch(threadCount)
         val executor = java.util.concurrent.Executors.newFixedThreadPool(threadCount)
 
-        for (i in 0 until threadCount) {
-            executor.submit {
-                val session = ConnectionSessionHolder.consumeSession("prof-race")
-                results.add(session)
-                latch.countDown()
+        try {
+            for (i in 0 until threadCount) {
+                executor.submit {
+                    try {
+                        val session = ConnectionSessionHolder.consumeSession("prof-race")
+                        results.add(session)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
             }
-        }
 
-        latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-        executor.shutdown()
+            assertTrue("Timed out waiting for concurrent consumers", latch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        } finally {
+            executor.shutdownNow()
+        }
 
         val nonNullCount = results.filterNotNull().size
         assertEquals("Strictly only one thread may consume the session", 1, nonNullCount)

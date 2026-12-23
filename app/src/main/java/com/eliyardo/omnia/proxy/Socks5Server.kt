@@ -14,13 +14,16 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -60,7 +63,12 @@ class Socks5Server(
         private const val REPLY_CONNECTION_REFUSED: Byte = 0x05
         private const val REPLY_TTL_EXPIRED: Byte = 0x06
         private const val REPLY_COMMAND_NOT_SUPPORTED: Byte = 0x07
+        private const val REPLY_ADDR_TYPE_NOT_SUPPORTED: Byte = 0x08
+        private const val MAX_CONCURRENT_UDP_DNS = 8
     }
+
+    // Shared across all UDP ASSOCIATE sessions so 64 associations cannot exhaust Dispatchers.IO
+    private val sharedUdpDnsSemaphore = Semaphore(MAX_CONCURRENT_UDP_DNS)
 
     override fun onConnectionLimitReached(clientSocket: Socket) {
         try {
@@ -89,7 +97,7 @@ class Socks5Server(
         // Step 3: Handle command
         when (request.command) {
             CMD_CONNECT -> handleConnect(clientSocket, input, output, request)
-            CMD_UDP_ASSOCIATE -> handleUdpAssociate(clientSocket, input, output)
+            CMD_UDP_ASSOCIATE -> handleUdpAssociate(clientSocket, input, output, request)
             CMD_BIND -> {
                 Log.d(tag, "BIND not supported")
                 sendReply(output, REPLY_COMMAND_NOT_SUPPORTED)
@@ -174,9 +182,12 @@ class Socks5Server(
         val version = input.read()
         if (version != SOCKS_VERSION.toInt()) return null
 
-        val command = input.read().toByte()
-        input.read() // reserved byte
-        val addressType = input.read().toByte()
+        val commandByte = input.read()
+        val rsvByte = input.read()
+        val atypByte = input.read()
+        if (commandByte < 0 || rsvByte < 0 || atypByte < 0) return null
+        val command = commandByte.toByte()
+        val addressType = atypByte.toByte()
 
         val destAddress = when (addressType) {
             ATYP_IPV4 -> {
@@ -189,7 +200,7 @@ class Socks5Server(
                 if (domainLen <= 0) return null
                 val domain = ByteArray(domainLen)
                 readFully(input, domain)
-                String(domain)
+                String(domain, Charsets.US_ASCII)
             }
             ATYP_IPV6 -> {
                 val addr = ByteArray(16)
@@ -203,7 +214,11 @@ class Socks5Server(
         val portLow = input.read()
         if (portHigh < 0 || portLow < 0) return null
         val destPort = (portHigh shl 8) or portLow
-        if (destPort !in 1..65535) return null
+        if (command == CMD_UDP_ASSOCIATE) {
+            if (destPort !in 0..65535) return null
+        } else {
+            if (destPort !in 1..65535) return null
+        }
 
         return Socks5Request(command, addressType, destAddress, destPort)
     }
@@ -215,6 +230,12 @@ class Socks5Server(
         request: Socks5Request
     ) {
         if (BuildConfig.DEBUG) Log.d(tag, "CONNECT ${request.destAddress}:${request.destPort}")
+
+        if (request.addressType == ATYP_IPV6 || request.destAddress.contains(':')) {
+            // Proxy mode lwIP stack is IPv4-only (LWIP_IPV6=0)
+            sendReply(clientOutput, REPLY_ADDR_TYPE_NOT_SUPPORTED)
+            return
+        }
 
         val host = if (request.addressType == ATYP_DOMAIN) {
             resolveTargetHost(request.destAddress) ?: run {
@@ -228,12 +249,14 @@ class Socks5Server(
         val connectedDeferred = CompletableDeferred<Boolean>()
         val dataQueue = RelayByteQueue(RELAY_MAX_QUEUED_BYTES)
         val connectionClosed = AtomicBoolean(false)
+        val sendReadySignal = Channel<Unit>(Channel.CONFLATED)
         val callback = createTunnelConnectionCallback(
-            clientSocket, connectedDeferred, dataQueue, connectionClosed, "SOCKS5"
+            clientSocket, connectedDeferred, dataQueue, connectionClosed, "SOCKS5", sendReadySignal
         )
 
         val connId = tunnelEngine.openConnection(host, request.destPort, callback)
         if (connId < 0) {
+            sendReadySignal.close()
             sendReply(clientOutput, REPLY_GENERAL_FAILURE)
             return
         }
@@ -241,29 +264,52 @@ class Socks5Server(
         val connected = try {
             withTimeout(CONNECT_TIMEOUT_MS.toLong()) { connectedDeferred.await() }
         } catch (_: TimeoutCancellationException) {
+            sendReadySignal.close()
             tunnelEngine.closeConnection(connId)
             sendReply(clientOutput, REPLY_TTL_EXPIRED)
             return
+        } catch (e: CancellationException) {
+            sendReadySignal.close()
+            tunnelEngine.closeConnection(connId)
+            throw e
         }
 
         if (!connected) {
+            sendReadySignal.close()
             tunnelEngine.closeConnection(connId)
             sendReply(clientOutput, REPLY_CONNECTION_REFUSED)
             return
         }
 
-        sendReply(clientOutput, REPLY_SUCCESS)
-        clientSocket.soTimeout = RELAY_IDLE_TIMEOUT_MS
+        try {
+            sendReply(clientOutput, REPLY_SUCCESS)
+            clientSocket.soTimeout = RELAY_READ_TICK_MS
+        } catch (e: Exception) {
+            sendReadySignal.close()
+            tunnelEngine.closeConnection(connId)
+            throw e
+        }
 
-        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed)
+        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed, sendReadySignal)
     }
 
     private suspend fun handleUdpAssociate(
         clientSocket: Socket,
         clientInput: InputStream,
-        clientOutput: OutputStream
+        clientOutput: OutputStream,
+        request: Socks5Request
     ) = withContext(Dispatchers.IO) {
         Log.d(tag, "UDP ASSOCIATE requested from ${clientSocket.inetAddress?.hostAddress ?: "?"}:${clientSocket.port}")
+
+        val expectedClientPort = request.destPort.takeIf { it > 0 }
+        val requestedAddr = if (request.addressType == ATYP_IPV4 || request.addressType == ATYP_IPV6) {
+            try { InetAddress.getByName(request.destAddress) } catch (_: Exception) { null }
+        } else null
+        if (requestedAddr != null && !requestedAddr.isAnyLocalAddress && requestedAddr != clientSocket.inetAddress) {
+            Log.w(tag, "UDP ASSOCIATE DST.ADDR ${request.destAddress} does not match TCP control peer")
+            sendReply(clientOutput, REPLY_GENERAL_FAILURE)
+            return@withContext
+        }
 
         val bindInetAddr = try {
             InetAddress.getByName(bindAddress)
@@ -287,16 +333,16 @@ class Socks5Server(
 
         val associationClosed = AtomicBoolean(false)
         val clientUdpEndpoint = AtomicReference<InetSocketAddress?>(null)
-        val lastActivityTime = AtomicLong(System.currentTimeMillis())
+        val idleTimeoutNs = TimeUnit.MILLISECONDS.toNanos(RELAY_IDLE_TIMEOUT_MS)
+        val lastActivityTimeNs = AtomicLong(System.nanoTime())
         val udpDnsCache = java.util.Collections.synchronizedMap(
-            object : java.util.LinkedHashMap<String, Pair<String, Long>>(64, 0.75f, true) {
-                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, Long>>?): Boolean {
+            object : java.util.LinkedHashMap<Pair<Boolean, String>, Pair<String, Long>>(64, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Boolean, String>, Pair<String, Long>>?): Boolean {
                     return size > 256
                 }
             }
         )
-        val udpDnsSemaphore = Semaphore(8)
-        val udpDnsCacheTtlMs = 60_000L
+        val udpDnsCacheTtlNs = TimeUnit.SECONDS.toNanos(60L)
 
         data class OutboundUdpPacket(val remoteHost: String, val remotePort: Int, val payload: ByteArray)
         val udpOutboundQueue = Channel<OutboundUdpPacket>(capacity = 64)
@@ -312,8 +358,8 @@ class Socks5Server(
             ) {
                 if (associationClosed.get() || relaySocket.isClosed) return
                 if (clientUdpEndpoint.get() == null) return
-                if (offset < 0 || length < 0 || offset + length > data.size) return
-                lastActivityTime.set(System.currentTimeMillis())
+                if (offset < 0 || length < 0 || offset > data.size - length) return
+                lastActivityTimeNs.set(System.nanoTime())
                 // Enqueue non-blockingly so lwip-loop thread never blocks on DNS or DatagramSocket.send()
                 udpOutboundQueue.trySend(
                     OutboundUdpPacket(remoteHost, remotePort, data.copyOfRange(offset, offset + length))
@@ -346,6 +392,7 @@ class Socks5Server(
                     for (pkt in udpOutboundQueue) {
                         if (associationClosed.get() || relaySocket.isClosed) break
                         val clientEndpoint = clientUdpEndpoint.get() ?: continue
+                        if (!AppSettings.isValidIpAddress(pkt.remoteHost)) continue
                         try {
                             val remoteIp = InetAddress.getByName(pkt.remoteHost)
                             val ipBytes = remoteIp.address
@@ -379,9 +426,9 @@ class Socks5Server(
                             try {
                                 packet.length = inBuf.size
                                 relaySocket.receive(packet)
-                                lastActivityTime.set(System.currentTimeMillis())
+                                lastActivityTimeNs.set(System.nanoTime())
                             } catch (_: SocketTimeoutException) {
-                                if (System.currentTimeMillis() - lastActivityTime.get() > RELAY_IDLE_TIMEOUT_MS) {
+                                if (System.nanoTime() - lastActivityTimeNs.get() > idleTimeoutNs) {
                                     Log.d(tag, "UDP associate relay socket idle timeout exceeded")
                                     break
                                 }
@@ -397,6 +444,10 @@ class Socks5Server(
 
                             if (packet.address != clientSocket.inetAddress) {
                                 Log.w(tag, "Dropping UDP packet from unauthorized source: ${packet.address}")
+                                continue
+                            }
+                            if (expectedClientPort != null && packet.port != expectedClientPort) {
+                                Log.w(tag, "Dropping UDP packet from unexpected port: ${packet.port}")
                                 continue
                             }
 
@@ -423,56 +474,64 @@ class Socks5Server(
                                 }
                                 ATYP_DOMAIN -> {
                                     val domainLen = inBuf[4].toInt() and 0xFF
-                                    if (len < 5 + domainLen + 2) continue
+                                    if (domainLen <= 0 || len < 5 + domainLen + 2) continue
                                     val domain = String(inBuf, 5, domainLen, Charsets.US_ASCII)
+                                    if (domain.any { it.code !in 0x21..0x7E }) continue
                                     val portIdx = 5 + domainLen
                                     val dstPort = ((inBuf[portIdx].toInt() and 0xFF) shl 8) or (inBuf[portIdx + 1].toInt() and 0xFF)
                                     val dataOffset = portIdx + 2
                                     val payloadLen = len - dataOffset
                                     if (dstPort <= 0 || payloadLen < 0) continue
 
-                                    val resolver = if (remoteDns) customDnsResolver else null
-                                    val now = System.currentTimeMillis()
+                                    // Snapshot remoteDns and resolver once so toggling settings mid-flight cannot mix modes
+                                    val useRemoteDns = remoteDns
+                                    if (useRemoteDns && AppSettings.isValidIpAddress(domain)) {
+                                        if (!domain.contains(':')) {
+                                            tunnelEngine.sendUdpData(connId, domain, dstPort, inBuf, dataOffset, payloadLen)
+                                        }
+                                        continue
+                                    }
+                                    val resolver = if (useRemoteDns) customDnsResolver else null
+                                    val cacheKey = useRemoteDns to domain.lowercase(Locale.ROOT)
+                                    val nowNs = System.nanoTime()
                                     val cachedIp = if (resolver == null) {
-                                        udpDnsCache[domain]?.takeIf { now < it.second }?.first
+                                        udpDnsCache[cacheKey]?.takeIf { (nowNs - it.second) < 0L }?.first
                                     } else null
                                     if (cachedIp != null) {
                                         tunnelEngine.sendUdpData(connId, cachedIp, dstPort, inBuf, dataOffset, payloadLen)
                                     } else {
-                                        // Acquire permit BEFORE copying up to 65 KB and spawning coroutine
-                                        if (!udpDnsSemaphore.tryAcquire()) continue
+                                        // Acquire shared permit BEFORE copying up to 65 KB and spawning coroutine
+                                        if (!sharedUdpDnsSemaphore.tryAcquire()) continue
                                         val payloadCopy = inBuf.copyOfRange(dataOffset, len)
                                         launch(Dispatchers.IO) {
                                             try {
                                                 if (associationClosed.get()) return@launch
-                                                val resolved = if (remoteDns) {
+                                                val resolved = if (useRemoteDns) {
                                                     if (resolver != null) resolver.resolveDomain(domain)
                                                     else tunnelEngine.resolveHostname(domain)
                                                 } else {
-                                                    try { InetAddress.getByName(domain).hostAddress } catch (_: Exception) { null }
+                                                    // lwIP is IPv4-only; filter to IPv4 records
+                                                    try {
+                                                        InetAddress.getAllByName(domain)
+                                                            .firstOrNull { it is Inet4Address }
+                                                            ?.hostAddress
+                                                    } catch (_: Exception) { null }
                                                 }
                                                 if (!resolved.isNullOrEmpty() && !associationClosed.get()) {
                                                     if (resolver == null) {
-                                                        udpDnsCache[domain] = resolved to (System.currentTimeMillis() + udpDnsCacheTtlMs)
+                                                        udpDnsCache[cacheKey] = resolved to (System.nanoTime() + udpDnsCacheTtlNs)
                                                     }
                                                     tunnelEngine.sendUdpData(connId, resolved, dstPort, payloadCopy, 0, payloadCopy.size)
                                                 }
                                             } finally {
-                                                udpDnsSemaphore.release()
+                                                sharedUdpDnsSemaphore.release()
                                             }
                                         }
                                     }
                                 }
                                 ATYP_IPV6 -> {
-                                    if (len < 22) continue
-                                    val dstHost = try {
-                                        InetAddress.getByAddress(inBuf.copyOfRange(4, 20)).hostAddress
-                                    } catch (_: Exception) { null }
-                                    val dstPort = ((inBuf[20].toInt() and 0xFF) shl 8) or (inBuf[21].toInt() and 0xFF)
-                                    val payloadLen = len - 22
-                                    if (dstHost != null && dstPort > 0 && payloadLen >= 0) {
-                                        tunnelEngine.sendUdpData(connId, dstHost, dstPort, inBuf, 22, payloadLen)
-                                    }
+                                    // lwIP is compiled with LWIP_IPV6=0; ignore unsupported IPv6 UDP destinations
+                                    Log.d(tag, "Dropping unsupported IPv6 UDP target in IPv4-only Proxy Mode")
                                 }
                             }
                         }
@@ -494,7 +553,7 @@ class Socks5Server(
                                     break
                                 }
                             } catch (_: SocketTimeoutException) {
-                                if (System.currentTimeMillis() - lastActivityTime.get() > RELAY_IDLE_TIMEOUT_MS) {
+                                if (System.nanoTime() - lastActivityTimeNs.get() > idleTimeoutNs) {
                                     Log.d(tag, "UDP associate TCP control connection idle timeout exceeded")
                                     break
                                 }

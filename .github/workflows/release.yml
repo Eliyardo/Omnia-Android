@@ -20,12 +20,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -67,11 +67,15 @@ jobs:
           # Strip leading 'v' for android versionName
           VERSION_NAME="${TAG#v}"
           
-          # Derive integer versionCode from tag (e.g. 1.0.4 -> 10004)
+          # Derive integer versionCode from tag using explicit base-10 arithmetic (e.g. 1.0.4 -> 10004)
           IFS='.' read -r major minor patch <<< "$VERSION_NAME"
-          major=${major:-1}
-          minor=${minor:-0}
-          patch=${patch:-0}
+          major=$((10#${major:-1}))
+          minor=$((10#${minor:-0}))
+          patch=$((10#${patch:-0}))
+          if (( minor >= 100 || patch >= 100 )); then
+            echo "::error::minor ($minor) and patch ($patch) must be < 100 to avoid versionCode collisions."
+            exit 1
+          fi
           VERSION_CODE=$(( major * 10000 + minor * 100 + patch ))
           
           echo "tag=$TAG" >> $GITHUB_OUTPUT
@@ -134,7 +138,7 @@ jobs:
           cat sha256sums.txt
 
       - name: Create GitHub Release and Upload APKs
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@aa9b70174f03a7f4ac043d379809f662e5231d03 # v3
         with:
           tag_name: ${{ steps.versioning.outputs.tag }}
           name: Omnia ${{ steps.versioning.outputs.tag }}

@@ -33,11 +33,19 @@ class CredentialStore(context: Context) {
         }
     }
 
+    sealed class LoadResult {
+        data class Found(val credentials: SavedCredentials) : LoadResult()
+        data object Empty : LoadResult()
+        data class DecryptError(val message: String) : LoadResult()
+    }
+
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private fun userKey(profileId: String) = "u_$profileId"
     private fun passKey(profileId: String) = "p_$profileId"
     private fun keyPassKey(profileId: String) = "k_$profileId"
+    private fun slotAad(profileId: String, slot: String): ByteArray =
+        "cred:$profileId:$slot".toByteArray(Charsets.UTF_8)
 
     fun save(
         profileId: String,
@@ -48,13 +56,22 @@ class CredentialStore(context: Context) {
         return try {
             val editor = prefs.edit()
             if (username != null) {
-                editor.putString(userKey(profileId), if (username.isNotBlank()) KeystoreHelper.encrypt(username.trim()) else "")
+                editor.putString(
+                    userKey(profileId),
+                    if (username.isNotBlank()) KeystoreHelper.encrypt(username.trim(), aad = slotAad(profileId, "u")) else ""
+                )
             }
             if (password != null) {
-                editor.putString(passKey(profileId), if (password.isNotEmpty()) KeystoreHelper.encrypt(password) else "")
+                editor.putString(
+                    passKey(profileId),
+                    if (password.isNotEmpty()) KeystoreHelper.encrypt(password, aad = slotAad(profileId, "p")) else ""
+                )
             }
             if (privateKeyPassword != null) {
-                editor.putString(keyPassKey(profileId), if (privateKeyPassword.isNotEmpty()) KeystoreHelper.encrypt(privateKeyPassword) else "")
+                editor.putString(
+                    keyPassKey(profileId),
+                    if (privateKeyPassword.isNotEmpty()) KeystoreHelper.encrypt(privateKeyPassword, aad = slotAad(profileId, "k")) else ""
+                )
             }
             editor.apply()
             true
@@ -64,18 +81,38 @@ class CredentialStore(context: Context) {
         }
     }
 
-    fun load(profileId: String): SavedCredentials? {
+    fun loadWithResult(profileId: String): LoadResult {
         val uRaw = prefs.getString(userKey(profileId), null)
         val pRaw = prefs.getString(passKey(profileId), null)
         val kRaw = prefs.getString(keyPassKey(profileId), null)
-        if (uRaw == null && pRaw == null && kRaw == null) return null
+        if (uRaw == null && pRaw == null && kRaw == null) return LoadResult.Empty
 
-        val u = decryptField(uRaw, "username")
-        val p = decryptField(pRaw, "password")
-        val k = decryptField(kRaw, "key passphrase")
+        val (u, uErr, uLegacy) = decryptField(uRaw, profileId, "u", "username")
+        val (p, pErr, pLegacy) = decryptField(pRaw, profileId, "p", "password")
+        val (k, kErr, kLegacy) = decryptField(kRaw, profileId, "k", "key passphrase")
+
+        val firstErr = uErr ?: pErr ?: kErr
+        if (firstErr != null) {
+            return LoadResult.DecryptError(firstErr)
+        }
+
+        // Transparently migrate legacy aad=null entries to domain-bound AAD ciphertexts
+        if (uLegacy || pLegacy || kLegacy) {
+            save(
+                profileId = profileId,
+                username = if (uLegacy) u else null,
+                password = if (pLegacy) p else null,
+                privateKeyPassword = if (kLegacy) k else null
+            )
+        }
 
         val creds = SavedCredentials(username = u, password = p, privateKeyPassword = k)
-        return if (creds.isEmpty) null else creds
+        return if (creds.isEmpty) LoadResult.Empty else LoadResult.Found(creds)
+    }
+
+    fun load(profileId: String): SavedCredentials? = when (val res = loadWithResult(profileId)) {
+        is LoadResult.Found -> res.credentials
+        else -> null
     }
 
     fun hasCredentials(profileId: String): Boolean = load(profileId) != null
@@ -95,22 +132,23 @@ class CredentialStore(context: Context) {
             .apply()
     }
 
-    private fun decryptField(raw: String?, label: String): String {
-        if (raw.isNullOrEmpty()) return ""
-        return when (val res = KeystoreHelper.decryptWithResult(raw)) {
-            is KeystoreHelper.DecryptionResult.Success -> res.decryptedText
-            is KeystoreHelper.DecryptionResult.Empty -> ""
+    private fun decryptField(raw: String?, profileId: String, slot: String, label: String): Triple<String, String?, Boolean> {
+        if (raw.isNullOrEmpty()) return Triple("", null, false)
+        val (res, usedLegacy) = KeystoreHelper.decryptWithResultAndLegacyFallback(raw, slotAad(profileId, slot))
+        return when (res) {
+            is KeystoreHelper.DecryptionResult.Success -> Triple(res.decryptedText, null, usedLegacy)
+            is KeystoreHelper.DecryptionResult.Empty -> Triple("", null, false)
             is KeystoreHelper.DecryptionResult.TagMismatch -> {
                 Log.w(TAG, "Failed to decrypt saved $label: ${res.message}")
-                ""
+                Triple("", "Saved $label failed integrity check", false)
             }
             is KeystoreHelper.DecryptionResult.KeyInvalidated -> {
                 Log.w(TAG, "Saved $label key invalidated: ${res.message}")
-                ""
+                Triple("", "Keystore key for saved $label was invalidated", false)
             }
             is KeystoreHelper.DecryptionResult.Failure -> {
                 Log.w(TAG, "Failed to decrypt saved $label: ${res.message}")
-                ""
+                Triple("", "Failed to decrypt saved $label", false)
             }
         }
     }

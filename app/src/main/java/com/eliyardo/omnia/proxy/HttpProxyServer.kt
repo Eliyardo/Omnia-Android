@@ -14,6 +14,7 @@ import java.net.InetAddress
 import java.net.Socket
 import java.net.URI
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 class HttpProxyServer(
@@ -70,7 +71,7 @@ class HttpProxyServer(
             return@withContext
         }
 
-        val method = parts[0].uppercase()
+        val method = parts[0].uppercase(Locale.ROOT)
         val target = parts[1]
 
         if (authRequired) {
@@ -104,9 +105,10 @@ class HttpProxyServer(
         if (!value.startsWith("Basic ", ignoreCase = true)) return false
 
         return try {
-            val token = value.substring(6)
+            val token = value.substring(6).trim()
+            if (token.isEmpty() || token.any { it.isWhitespace() }) return false
             val decodedBytes = (try {
-                android.util.Base64.decode(token, android.util.Base64.DEFAULT)
+                android.util.Base64.decode(token, android.util.Base64.NO_WRAP)
             } catch (_: Throwable) {
                 null
             }) ?: Base64.getDecoder().decode(token)
@@ -144,6 +146,9 @@ class HttpProxyServer(
             Pair(h, p)
         }
         if (host.isBlank() || port == null || port !in 1..65535) return null
+        if (host.contains('/') || host.contains('\\') || host.contains('@') || host.any { it.isWhitespace() || it.code < 0x21 }) {
+            return null
+        }
         return Pair(host, port)
     }
 
@@ -158,6 +163,11 @@ class HttpProxyServer(
             return
         }
 
+        if (host.contains(':')) {
+            sendErrorResponse(clientOutput, 501, "Not Implemented - IPv6 not supported in Proxy Mode")
+            return
+        }
+
         if (BuildConfig.DEBUG) Log.d(tag, "CONNECT $host:$port")
 
         val resolvedHost = resolveTargetHost(host) ?: run {
@@ -168,12 +178,14 @@ class HttpProxyServer(
         val connectedDeferred = CompletableDeferred<Boolean>()
         val dataQueue = RelayByteQueue(RELAY_MAX_QUEUED_BYTES)
         val connectionClosed = AtomicBoolean(false)
+        val sendReadySignal = Channel<Unit>(Channel.CONFLATED)
         val callback = createTunnelConnectionCallback(
-            clientSocket, connectedDeferred, dataQueue, connectionClosed, "HTTP CONNECT"
+            clientSocket, connectedDeferred, dataQueue, connectionClosed, "HTTP CONNECT", sendReadySignal
         )
 
         val connId = tunnelEngine.openConnection(resolvedHost, port, callback)
         if (connId < 0) {
+            sendReadySignal.close()
             sendErrorResponse(clientOutput, 502, "Bad Gateway - tunnel connection failed")
             return
         }
@@ -181,12 +193,18 @@ class HttpProxyServer(
         val connected = try {
             withTimeout(CONNECT_TIMEOUT_MS.toLong()) { connectedDeferred.await() }
         } catch (_: TimeoutCancellationException) {
+            sendReadySignal.close()
             tunnelEngine.closeConnection(connId)
             sendErrorResponse(clientOutput, 504, "Gateway Timeout")
             return
+        } catch (e: CancellationException) {
+            sendReadySignal.close()
+            tunnelEngine.closeConnection(connId)
+            throw e
         }
 
         if (!connected) {
+            sendReadySignal.close()
             tunnelEngine.closeConnection(connId)
             sendErrorResponse(clientOutput, 502, "Bad Gateway - connection refused")
             return
@@ -194,9 +212,9 @@ class HttpProxyServer(
 
         clientOutput.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
         clientOutput.flush()
-        clientSocket.soTimeout = RELAY_IDLE_TIMEOUT_MS
+        clientSocket.soTimeout = RELAY_READ_TICK_MS
 
-        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed)
+        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed, sendReadySignal)
     }
 
     private suspend fun handlePlainHttp(
@@ -214,6 +232,11 @@ class HttpProxyServer(
             return
         }
 
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "http") {
+            sendErrorResponse(clientOutput, 400, "Bad Request - only http:// scheme supported for plain proxy requests")
+            return
+        }
         val hostRaw = uri.host ?: run {
             sendErrorResponse(clientOutput, 400, "Bad Request - missing host")
             return
@@ -222,8 +245,17 @@ class HttpProxyServer(
             hostRaw.substring(1, hostRaw.length - 1)
         } else hostRaw
         val port = if (uri.port > 0) uri.port else 80
+        if (port !in 1..65535) {
+            sendErrorResponse(clientOutput, 400, "Bad Request - invalid port")
+            return
+        }
         val rawPath = uri.rawPath
         val path = (if (rawPath.isNullOrEmpty()) "/" else rawPath) + (if (uri.rawQuery != null) "?${uri.rawQuery}" else "")
+
+        if (host.contains(':')) {
+            sendErrorResponse(clientOutput, 501, "Not Implemented - IPv6 not supported in Proxy Mode")
+            return
+        }
 
         if (BuildConfig.DEBUG) Log.d(tag, "HTTP $method $host:$port")
 
@@ -235,12 +267,14 @@ class HttpProxyServer(
         val connectedDeferred = CompletableDeferred<Boolean>()
         val dataQueue = RelayByteQueue(RELAY_MAX_QUEUED_BYTES)
         val connectionClosed = AtomicBoolean(false)
+        val sendReadySignal = Channel<Unit>(Channel.CONFLATED)
         val callback = createTunnelConnectionCallback(
-            clientSocket, connectedDeferred, dataQueue, connectionClosed, "Plain HTTP"
+            clientSocket, connectedDeferred, dataQueue, connectionClosed, "Plain HTTP", sendReadySignal
         )
 
         val connId = tunnelEngine.openConnection(resolvedHost, port, callback)
         if (connId < 0) {
+            sendReadySignal.close()
             sendErrorResponse(clientOutput, 502, "Bad Gateway")
             return
         }
@@ -248,27 +282,56 @@ class HttpProxyServer(
         val connected = try {
             withTimeout(CONNECT_TIMEOUT_MS.toLong()) { connectedDeferred.await() }
         } catch (_: TimeoutCancellationException) {
+            sendReadySignal.close()
             tunnelEngine.closeConnection(connId)
             sendErrorResponse(clientOutput, 504, "Gateway Timeout")
             return
+        } catch (e: CancellationException) {
+            sendReadySignal.close()
+            tunnelEngine.closeConnection(connId)
+            throw e
         }
 
         if (!connected) {
+            sendReadySignal.close()
             tunnelEngine.closeConnection(connId)
             sendErrorResponse(clientOutput, 502, "Bad Gateway")
             return
         }
 
         val rewrittenRequest = buildRewrittenPlainHttpRequest(method, path, headerLines)
-        val sent = tunnelEngine.sendData(connId, rewrittenRequest.toByteArray(Charsets.US_ASCII))
-        if (sent < 0) {
-            tunnelEngine.closeConnection(connId)
-            sendErrorResponse(clientOutput, 502, "Bad Gateway - failed to send request")
-            return
+        val reqBytes = rewrittenRequest.toByteArray(Charsets.US_ASCII)
+        var reqOff = 0
+        val sendDeadlineNs = System.nanoTime() + CONNECT_TIMEOUT_MS * 1_000_000L
+        var transferredToRelay = false
+        try {
+            while (reqOff < reqBytes.size && !connectionClosed.get() && running.get()) {
+                val sent = tunnelEngine.sendData(connId, reqBytes, reqOff, reqBytes.size - reqOff)
+                when {
+                    sent > 0 -> reqOff += sent
+                    sent == 0 -> {
+                        if (System.nanoTime() > sendDeadlineNs) break
+                        withTimeoutOrNull(SEND_BACKPRESSURE_WAIT_MS) { sendReadySignal.receive() }
+                    }
+                    else -> break
+                }
+            }
+            if (reqOff < reqBytes.size) {
+                sendReadySignal.close()
+                tunnelEngine.closeConnection(connId)
+                sendErrorResponse(clientOutput, 502, "Bad Gateway - failed to send request")
+                return
+            }
+            transferredToRelay = true
+        } finally {
+            if (!transferredToRelay) {
+                sendReadySignal.close()
+                tunnelEngine.closeConnection(connId)
+            }
         }
 
-        clientSocket.soTimeout = RELAY_IDLE_TIMEOUT_MS
-        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed)
+        clientSocket.soTimeout = RELAY_READ_TICK_MS
+        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed, sendReadySignal)
     }
 
     internal fun buildRewrittenPlainHttpRequest(
@@ -276,15 +339,33 @@ class HttpProxyServer(
         path: String,
         headerLines: List<String>
     ): String {
-        val version = headerLines.firstOrNull()?.split(" ")?.getOrNull(2)?.ifBlank { "HTTP/1.1" } ?: "HTTP/1.1"
+        val rawVersion = headerLines.firstOrNull()?.split(" ")?.getOrNull(2)?.trim()
+        val version = if (rawVersion == "HTTP/1.0" || rawVersion == "HTTP/1.1") rawVersion else "HTTP/1.1"
+        val cleanPath = path.replace('\r', ' ').replace('\n', ' ')
+        // Collect RFC 9110 §7.6.1 dynamic hop-by-hop header names listed in Connection: headers
+        val dynamicHopByHop = mutableSetOf("keep-alive", "te", "trailer", "upgrade", "connection", "transfer-encoding")
+        for (i in 1 until headerLines.size) {
+            val line = headerLines[i]
+            if (line.startsWith("Connection:", ignoreCase = true)) {
+                line.substringAfter(':').split(',').forEach { token ->
+                    val name = token.trim().lowercase(Locale.ROOT)
+                    if (name.isNotEmpty() && name != "content-length" && name != "host") {
+                        dynamicHopByHop.add(name)
+                    }
+                }
+            }
+        }
         val rewrittenRequest = StringBuilder()
-        rewrittenRequest.append("$method $path $version\r\n")
+        rewrittenRequest.append("$method $cleanPath $version\r\n")
 
         for (i in 1 until headerLines.size) {
             val line = headerLines[i]
             if (line.isEmpty()) continue
+            // Strip bare CR/LF injection inside any header line
+            if (line.contains('\r') || line.contains('\n')) continue
             if (line.startsWith("Proxy-", ignoreCase = true)) continue
-            if (line.startsWith("Connection:", ignoreCase = true)) continue
+            val headerName = line.substringBefore(':').trim().lowercase(Locale.ROOT)
+            if (headerName in dynamicHopByHop && headerName != "transfer-encoding") continue
             rewrittenRequest.append("$line\r\n")
         }
         rewrittenRequest.append("Connection: close\r\n\r\n")
@@ -294,10 +375,10 @@ class HttpProxyServer(
     internal fun readHttpHeaders(input: InputStream): ByteArray? {
         val buffer = ByteArray(MAX_HEADER_SIZE)
         var offset = 0
-        val deadline = System.currentTimeMillis() + PRE_AUTH_TIMEOUT_MS
+        val deadlineNs = System.nanoTime() + PRE_AUTH_TIMEOUT_MS * 1_000_000L
 
         while (offset < MAX_HEADER_SIZE - 1) {
-            if (System.currentTimeMillis() > deadline) {
+            if (System.nanoTime() > deadlineNs) {
                 return null // Slowloris timeout protection
             }
             val b = input.read()

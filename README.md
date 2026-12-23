@@ -31,7 +31,7 @@ The application operates in two distinct modes:
 - **OpenVPN 3 Core & OpenSSL 3**: Backed by the official OpenVPN 3 C++ client engine and OpenSSL 3 for protocol processing.
 - **3-Tier Cryptographic Security Levels**:
   - *Preferred (Default)*: Restricts ciphers to modern AEAD suites (AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305), enforces strict certificate verification, and disallows weak signatures.
-  - *Legacy*: Permits standard ciphers (including AES-CBC and BF-CBC) and legacy certificates for compatibility with existing network infrastructure.
+  - *Legacy*: Permits AES-CBC, 3DES, TLS 1.2+, and legacy SHA-1/1024-bit RSA certs for compatibility with older servers (`BF-CBC`, `DES`, and `MD4` are not bundled).
   - *Insecure*: Disables certificate profile restrictions when connecting to legacy servers with outdated algorithms.
 - **Enforce TLS 1.3**: Optional toggle to require a minimum of TLS 1.3 for the control channel handshake.
 - **Protocol Override**: Configurable transport selection:
@@ -40,14 +40,15 @@ The application operates in two distinct modes:
   - *Force UDP*: Enforces UDP transport across all configured remote endpoints.
   - *Force TCP*: Forces TCP connection attempts for environments where UDP traffic is filtered.
 - **Handshake Timeout & Continuous Retry**: Configurable connection attempt timeouts (`10s`, `30s`, `1m` default, `2m`), or `Continuous Retry` to maintain persistence across volatile network conditions.
-- **Confirmation on Disconnect**: Optional confirmation dialog before tearing down an active session to prevent inadvertent disconnection.
+- **Confirmation Dialogs**: 4-way confirmation modes (`None`, `On Disconnect`, `On Reconnect`, `All`) to prompt before disrupting an active session.
+- **Session Features & Diagnostics**: Live in-app connection log viewer (`TunnelLogBuffer` with redaction, filtering, copy, and share), per-profile encrypted saved credentials (`CredentialStore`) with private-key passphrase and static/dynamic MFA challenge prompts, Seamless Tunnel (`tunPersist`), Battery Saver screen-off pause/resume, zero-traffic captive portal detection, pinned home-screen shortcuts with optional auto-minimize, and HTTPS-only URL profile import with SSRF filtering and staged review.
 
 ### Network Routing & Integration
 - **Kill Switch (Block Traffic on Drop)**: In TUN mode, preserves the virtual interface and blackhole routing (`0.0.0.0/0` and `::/0`) upon unexpected connection drops while the service is running, preventing unencrypted traffic leaks until manually restored or disconnected. *(For kill-switch enforcement across OS process death, enable Android's built-in **Always-on VPN** and **Block connections without VPN** settings.)*
 - **Per-App Split Tunneling**: Available in TUN mode. Supports both allowlist (only selected applications use the tunnel) and denylist (selected applications bypass the tunnel) rules.
 - **Bypass Local LAN**: Dynamically excludes the active network's local link-subnet using `excludeRoute` on Android 13+ (API 33+), ensuring local network devices (printers, gateways, home servers) remain reachable without blanket-leaking private enterprise IP ranges.
-- **LAN Proxy Sharing**: In Proxy Mode, allows binding local SOCKS5 and HTTP proxy interfaces to `0.0.0.0` with optional username/password authentication so other devices on the local Wi-Fi network can route through the tunnel.
-- **Upstream HTTP Proxy**: Connects to OpenVPN servers via an upstream HTTP proxy using HTTP CONNECT tunneling, with optional Basic authentication. Functions across both TUN and Proxy modes.
+- **LAN Proxy Sharing**: In Proxy Mode, allows binding local SOCKS5 and HTTP proxy interfaces to `0.0.0.0` so other devices on the local Wi-Fi network can route through the tunnel. Fails closed: stays bound to `127.0.0.1` until proxy authentication (username and password) is enabled and decryptable. Note: HTTP Basic and SOCKS5 username/password credentials travel unencrypted over the local network — use only on trusted Wi-Fi.
+- **Upstream HTTP Proxy**: Connects to OpenVPN servers via an upstream HTTP proxy using HTTP CONNECT tunneling, with optional Basic authentication (cleartext Basic auth is disabled by default). Functions across both TUN and Proxy modes.
 
 ### DNS Resolution & Leak Prevention
 - **Config Default & Custom DNS Protocols (Both Modes)**: Defaults to OpenVPN server-pushed DNS (`dhcp-option DNS`). When switching to **Custom DNS**, the protocol is detected automatically from the entered syntax:
@@ -62,7 +63,7 @@ The application operates in two distinct modes:
 - **Dual-Stack IPv6 Leak Protection**: In TUN mode, configures a dummy IPv6 ULA route (`fd00::1/128` and `::/0`) whenever IPv6 is unconfigured or disabled, ensuring dual-stack Android devices do not leak `AAAA` queries over physical interfaces.
 
 ### Profile & Credential Management
-- **Profile Import**: Parses standard `.ovpn` configuration files, requiring inline certificate/key blocks (`<ca>`, `<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`). External CA file references are rejected with a clear error because Android sandboxing restricts arbitrary file access.
+- **Profile Import**: Parses standard `.ovpn` configuration files (or fetches via HTTPS URL with SSRF checks), requiring inline certificate/key blocks (`<ca>` or `<pkcs12>`, plus optional `<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`). External CA file references are rejected with a clear error because Android sandboxing restricts arbitrary file access.
 - **Encrypted Credential Storage**: Passwords and proxy credentials are encrypted at rest using AES-256-GCM backed by the Android Keystore. Profiles are staged and stored via AES-256-GCM AEAD encryption with profile ID bound as AAD.
 - **In-App Profile Editor**: Allows modifying remote addresses, ports, protocols, and authentication credentials with strict host/protocol validation and preservation of secondary remote endpoints.
 
@@ -172,10 +173,10 @@ cd Omnia-Android
 ```
 
 Release APKs are output to `app/build/outputs/apk/release/`:
-- `Omnia-1.4.0-arm64-v8a-release.apk`
-- `Omnia-1.4.0-armeabi-v7a-release.apk`
-- `Omnia-1.4.0-x86_64-release.apk`
-- `Omnia-1.4.0-universal-release.apk`
+- `Omnia-1.4.1-arm64-v8a-release.apk`
+- `Omnia-1.4.1-armeabi-v7a-release.apk`
+- `Omnia-1.4.1-x86_64-release.apk`
+- `Omnia-1.4.1-universal-release.apk`
 
 ---
 

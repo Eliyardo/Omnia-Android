@@ -11,9 +11,9 @@ android {
     compileSdk = 35
 
     val vCode = (project.findProperty("versionCode") as? String)?.toIntOrNull()
-        ?: System.getenv("VERSION_CODE")?.toIntOrNull() ?: 10400
+        ?: System.getenv("VERSION_CODE")?.toIntOrNull() ?: 10401
     val vName = (project.findProperty("versionName") as? String)
-        ?: System.getenv("VERSION_NAME") ?: "1.4.0"
+        ?: System.getenv("VERSION_NAME") ?: "1.4.1"
 
     defaultConfig {
         applicationId = "com.eliyardo.omnia"
@@ -68,10 +68,8 @@ android {
                         "REQUIRE_RELEASE_SIGNING=true, but KEY_ALIAS is missing/invalid and keystore has ${keyEntries.size} key entries."
                     )
                 } else {
-                    val matching = keyEntries.firstOrNull() ?: aliases.firstOrNull()
-                    if (matching != null) {
-                        releaseKeyAlias = matching
-                    }
+                    releaseKeyAlias = null
+                    println("=== Warning: KEY_ALIAS is missing/invalid and keystore has ${keyEntries.size} key entries; disabling release signing instead of guessing ===")
                 }
             }
         } catch (e: GradleException) {

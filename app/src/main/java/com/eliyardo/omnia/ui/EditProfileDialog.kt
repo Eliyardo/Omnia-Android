@@ -37,6 +37,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.eliyardo.omnia.profile.OvpnProfile
+import java.util.Locale
+
+private val EDIT_VALID_HOST_REGEX = Regex("^[a-zA-Z0-9._:\\[\\]-]+$")
+private val EDIT_AUTH_TAG_REGEX = Regex("(?i)<\\s*/?\\s*auth-user-pass\\s*>")
 @Composable
 fun EditProfileDialog(
     profile: OvpnProfile,
@@ -45,10 +49,12 @@ fun EditProfileDialog(
     onSave: (id: String, name: String, host: String, port: Int, proto: String, username: String?, password: String?) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val originalProto = remember(profile.id) { profile.protocol.lowercase(Locale.ROOT) }
+    val originalProtoFamily = remember(profile.id) { if (originalProto.startsWith("tcp")) "tcp" else "udp" }
     var name by remember(profile.id) { mutableStateOf(profile.name) }
     var host by remember(profile.id) { mutableStateOf(profile.remoteHost) }
     var portText by remember(profile.id) { mutableStateOf(profile.remotePort.toString()) }
-    var proto by remember(profile.id) { mutableStateOf(if (profile.protocol.lowercase().startsWith("tcp")) "tcp" else "udp") }
+    var proto by remember(profile.id) { mutableStateOf(originalProtoFamily) }
     var username by remember(profile.id) { mutableStateOf(profile.inlineUsername ?: "") }
     var password by remember(profile.id) { mutableStateOf(profile.inlinePassword ?: "") }
     var showPassword by remember(profile.id) { mutableStateOf(false) }
@@ -231,6 +237,17 @@ fun EditProfileDialog(
                         )
 
                         Spacer(modifier = Modifier.height(10.dp))
+
+                        if (hasSavedCredentials && host.trim().isNotBlank() &&
+                            !host.trim().equals(profile.remoteHost, ignoreCase = true)
+                        ) {
+                            Text(
+                                text = "Changing the server host will clear saved Keystore credentials for this profile.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -439,25 +456,43 @@ fun EditProfileDialog(
                     Button(
                         onClick = {
                             val port = portText.toIntOrNull()
-                            if (host.isBlank()) {
+                            val trimmedHost = host.trim()
+                            if (host.contains('\r') || host.contains('\n')) {
+                                errorText = "Server host cannot contain line breaks"
+                                return@Button
+                            }
+                            if (trimmedHost.isBlank()) {
                                 errorText = "Server host address cannot be empty"
+                                return@Button
+                            }
+                            if (trimmedHost.any { it.isWhitespace() } || !EDIT_VALID_HOST_REGEX.matches(trimmedHost)) {
+                                errorText = "Invalid server hostname or IP address"
                                 return@Button
                             }
                             if (port == null || port !in 1..65535) {
                                 errorText = "Please enter a valid port (1 - 65535)"
                                 return@Button
                             }
+                            if (username.contains('\r') || username.contains('\n') || password.contains('\r') || password.contains('\n')) {
+                                errorText = "Credentials cannot contain line breaks"
+                                return@Button
+                            }
+                            if (EDIT_AUTH_TAG_REGEX.containsMatchIn(username) || EDIT_AUTH_TAG_REGEX.containsMatchIn(password)) {
+                                errorText = "Credentials cannot contain <auth-user-pass> tags"
+                                return@Button
+                            }
                             val finalName = name.ifBlank { profile.name }
                             val trimmedUser = username.trim()
-                            val hadExternalAuth = profile.hasAuth && !profile.hasInlineCredentials
+                            val hadExternalAuth = profile.hasAuth && profile.inlineUsername.isNullOrBlank()
                             val userArg = if (hadExternalAuth && trimmedUser.isEmpty() && password.isEmpty()) null else trimmedUser
                             val passArg = if (hadExternalAuth && trimmedUser.isEmpty() && password.isEmpty()) null else password
+                            val effectiveProto = if (proto == originalProtoFamily && originalProto.isNotBlank()) originalProto else proto
                             onSave(
                                 profile.id,
                                 finalName.trim(),
-                                host.trim(),
+                                trimmedHost,
                                 port,
-                                proto,
+                                effectiveProto,
                                 userArg,
                                 passArg
                             )

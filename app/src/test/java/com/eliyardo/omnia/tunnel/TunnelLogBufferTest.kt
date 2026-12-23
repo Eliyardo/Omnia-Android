@@ -41,27 +41,50 @@ class TunnelLogBufferTest {
         assertFalse(edgeClean.contains("xyz"))
         assertFalse(edgeClean.contains("other=1"))
         assertFalse(edgeClean.contains("p@ss"))
+
+        val extended = "Proxy-Authorization: Basic dXNlcjpwYXNz Authorization: Digest username=\"bob\", response=\"deadbeef\""
+        val extendedClean = TunnelLogBuffer.sanitize(extended)
+        assertFalse(extendedClean.contains("dXNlcjpwYXNz"))
+        assertFalse(extendedClean.contains("deadbeef"))
+        assertTrue(extendedClean.contains("Proxy-Authorization: Basic [REDACTED]"))
+        assertTrue(extendedClean.contains("Authorization: Digest [REDACTED]"))
+
+        val preTruncated = "password=\"a\\\"b secret\" " + "x".repeat(600) + " api_key=superSecretTail"
+        val preTruncatedClean = TunnelLogBuffer.sanitize(preTruncated)
+        assertFalse(preTruncatedClean.contains("secret"))
+        assertFalse(preTruncatedClean.contains("superSecretTail"))
+
+        val multiline = TunnelLogBuffer.sanitizeMultiline("line1 password=alpha\nline2 token=beta")
+        assertTrue(multiline.contains('\n'))
+        assertFalse(multiline.contains("alpha"))
+        assertFalse(multiline.contains("beta"))
     }
 
     @Test
     fun ringBuffer_capsSizeFiltersAndClears() {
-        TunnelLogBuffer.clear()
-        TunnelLogBuffer.minLevel = TunnelLogBuffer.LEVEL_DEBUG
+        val prevLevel = TunnelLogBuffer.minLevel
+        try {
+            TunnelLogBuffer.clear()
+            TunnelLogBuffer.minLevel = TunnelLogBuffer.LEVEL_DEBUG
 
-        repeat(TunnelLogBuffer.MAX_ENTRIES + 25) { idx ->
-            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "Test", "msg-$idx")
+            repeat(TunnelLogBuffer.MAX_ENTRIES + 25) { idx ->
+                TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "Test", "msg-$idx")
+            }
+            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_ERROR, "Test", "boom")
+
+            val entries = TunnelLogBuffer.entries.value
+            assertEquals(TunnelLogBuffer.MAX_ENTRIES, entries.size)
+            assertEquals("boom", entries.last().message)
+
+            val errorsOnly = TunnelLogBuffer.exportText(TunnelLogBuffer.LEVEL_ERROR)
+            assertTrue(errorsOnly.contains("boom"))
+            assertFalse(errorsOnly.contains("msg-"))
+
+            TunnelLogBuffer.clear()
+            assertTrue(TunnelLogBuffer.entries.value.isEmpty())
+        } finally {
+            TunnelLogBuffer.minLevel = prevLevel
+            TunnelLogBuffer.clear()
         }
-        TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_ERROR, "Test", "boom")
-
-        val entries = TunnelLogBuffer.entries.value
-        assertEquals(TunnelLogBuffer.MAX_ENTRIES, entries.size)
-        assertEquals("boom", entries.last().message)
-
-        val errorsOnly = TunnelLogBuffer.exportText(TunnelLogBuffer.LEVEL_ERROR)
-        assertTrue(errorsOnly.contains("boom"))
-        assertFalse(errorsOnly.contains("msg-"))
-
-        TunnelLogBuffer.clear()
-        assertTrue(TunnelLogBuffer.entries.value.isEmpty())
     }
 }

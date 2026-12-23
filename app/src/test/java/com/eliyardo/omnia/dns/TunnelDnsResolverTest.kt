@@ -2,6 +2,7 @@ package com.eliyardo.omnia.dns
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -427,10 +428,15 @@ class TunnelDnsResolverTest {
 
     @Test
     fun doh_rejectsWrongContentTypeOversizeContentLengthAndUnterminatedChunked() {
+        val q = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0x1111)
+        val dnsBody = buildAResponse(q, "203.0.113.1")
+        val hexLen = dnsBody.size.toString(16)
         val badResponses = listOf(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nhello".toByteArray(),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 999999\r\n\r\n".toByteArray(),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n".toByteArray()
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${dnsBody.size}\r\n\r\n".toByteArray(Charsets.US_ASCII) + dnsBody,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 999999\r\n\r\n".toByteArray(Charsets.US_ASCII),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n$hexLen\r\n".toByteArray(Charsets.US_ASCII) + dnsBody + "\r\n".toByteArray(Charsets.US_ASCII),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: ${dnsBody.size}\r\nContent-Length: ${dnsBody.size + 1}\r\n\r\n".toByteArray(Charsets.US_ASCII) + dnsBody,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: ${dnsBody.size}\r\nTransfer-Encoding: chunked\r\n\r\n".toByteArray(Charsets.US_ASCII) + dnsBody
         )
         for (rawResp in badResponses) {
             val transport = FakeTransport(
@@ -441,8 +447,250 @@ class TunnelDnsResolverTest {
                 primary = DnsEndpoint.parse("https://1.1.1.1/dns-query", DnsProtocol.DOH)!!
             )
             val resolver = TunnelDnsResolver(cfg, transport)
-            val q = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0x1111)
             assertNull("Expected malformed DoH response to be rejected", resolver.forwardRawQuery(q))
         }
+    }
+
+    @Test
+    fun forwardRawQuery_cachesPositiveAndNegativeAndRewritesTxId() {
+        var calls = 0
+        val transport = FakeTransport(
+            udpHandler = { _, _, q ->
+                calls++
+                val question = DnsWireCodec.parseQuestion(q)
+                when (question?.domain) {
+                    "wire.example" -> buildAResponse(q, "203.0.113.55", ttlSeconds = 120)
+                    "nx.example" -> {
+                        val resp = buildAResponse(q, "0.0.0.0")
+                        resp[3] = 0x83.toByte() // NXDOMAIN
+                        resp[6] = 0x00; resp[7] = 0x00
+                        resp.copyOf(q.size)
+                    }
+                    "servfail.example" -> {
+                        val resp = buildAResponse(q, "0.0.0.0")
+                        resp[3] = 0x82.toByte() // SERVFAIL
+                        resp[6] = 0x00; resp[7] = 0x00
+                        resp.copyOf(q.size)
+                    }
+                    else -> null
+                }
+            }
+        )
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.UDP,
+            primary = DnsEndpoint.parse("1.1.1.1", DnsProtocol.UDP)!!
+        )
+        val resolver = TunnelDnsResolver(cfg, transport)
+
+        val q1 = DnsWireCodec.buildQuery("wire.example", DnsWireCodec.TYPE_A, txId = 0x0001)
+        val q2 = DnsWireCodec.buildQuery("wire.example", DnsWireCodec.TYPE_A, txId = 0xBEEF)
+        val r1 = resolver.forwardRawQuery(q1)
+        val r2 = resolver.forwardRawQuery(q2)
+        assertNotNull(r1)
+        assertNotNull(r2)
+        assertEquals(0xBE.toByte(), r2!![0])
+        assertEquals(0xEF.toByte(), r2[1])
+        assertEquals(listOf("203.0.113.55"), DnsWireCodec.parseResponse(r2, expectedTxId = 0xBEEF)!!.addresses)
+        assertEquals("Positive wire response should be served from cache", 1, calls)
+
+        // Negative NXDOMAIN cached
+        val n1 = DnsWireCodec.buildQuery("nx.example", DnsWireCodec.TYPE_A, txId = 0x1001)
+        val n2 = DnsWireCodec.buildQuery("nx.example", DnsWireCodec.TYPE_A, txId = 0x1002)
+        assertNotNull(resolver.forwardRawQuery(n1))
+        val nr2 = resolver.forwardRawQuery(n2)
+        assertNotNull(nr2)
+        assertEquals(0x10.toByte(), nr2!![0])
+        assertEquals(0x02.toByte(), nr2[1])
+        assertEquals("NXDOMAIN should be negative-cached", 2, calls)
+
+        // SERVFAIL must NOT be cached
+        val sf = DnsWireCodec.buildQuery("servfail.example", DnsWireCodec.TYPE_A, txId = 0x2001)
+        assertNotNull(resolver.forwardRawQuery(sf))
+        assertNotNull(resolver.forwardRawQuery(sf))
+        assertEquals("SERVFAIL must not be cached", 4, calls)
+
+        // Changing server-pushed DNS invalidates wire cache
+        resolver.updateServerPushedDns(listOf("9.9.9.9"))
+        assertNotNull(resolver.forwardRawQuery(q1))
+        assertEquals("Server DNS change should clear wire cache", 5, calls)
+
+        // explicit clearCaches invalidates wire cache
+        resolver.clearCaches()
+        assertNotNull(resolver.forwardRawQuery(q1))
+        assertEquals("clearCaches should clear wire cache", 6, calls)
+    }
+
+    @Test
+    fun doh_chunkedWithTrailerIsReusableAndAccepted() {
+        val query = DnsWireCodec.buildQuery("trailer.example", DnsWireCodec.TYPE_A, txId = 0x4444)
+        val dnsBody = buildAResponse(query, "198.51.100.77")
+        val chunkSizeHex = dnsBody.size.toString(16)
+        var capturedCanReuse: Boolean? = null
+        val transport = object : TunnelDnsTransport {
+            override fun exchangeUdp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? = null
+            override fun exchangeTcp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? = null
+            override fun exchangeTls(
+                connectIp: String,
+                port: Int,
+                sniHost: String,
+                isIpLiteral: Boolean,
+                timeoutMs: Int,
+                session: (input: InputStream, write: (ByteArray) -> Unit) -> ByteArray?
+            ): ByteArray? = null
+
+            override fun exchangeTlsReusable(
+                connectIp: String,
+                port: Int,
+                sniHost: String,
+                isIpLiteral: Boolean,
+                timeoutMs: Int,
+                session: (input: InputStream, write: (ByteArray) -> Unit) -> TlsExchangeResult
+            ): ByteArray? {
+                val payload = ("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                    "$chunkSizeHex\r\n").toByteArray(Charsets.US_ASCII) +
+                    dnsBody +
+                    "\r\n0\r\nX-Trailer: 1\r\n\r\n".toByteArray(Charsets.US_ASCII)
+                val res = session(ByteArrayInputStream(payload)) { }
+                capturedCanReuse = res.canReuse
+                return res.response
+            }
+        }
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.DOH,
+            primary = DnsEndpoint.parse("https://1.1.1.1/dns-query", DnsProtocol.DOH)!!
+        )
+        val resp = TunnelDnsResolver(cfg, transport).forwardRawQuery(query)
+        assertArrayEquals(dnsBody, resp)
+        assertEquals(true, capturedCanReuse)
+    }
+
+    @Test
+    fun doh_connectionCloseDisablesKeepAliveReuse() {
+        val query = DnsWireCodec.buildQuery("close.example", DnsWireCodec.TYPE_A, txId = 0x5555)
+        val dnsBody = buildAResponse(query, "198.51.100.88")
+        var capturedCanReuse: Boolean? = null
+        val transport = object : TunnelDnsTransport {
+            override fun exchangeUdp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? = null
+            override fun exchangeTcp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? = null
+            override fun exchangeTls(
+                connectIp: String,
+                port: Int,
+                sniHost: String,
+                isIpLiteral: Boolean,
+                timeoutMs: Int,
+                session: (input: InputStream, write: (ByteArray) -> Unit) -> ByteArray?
+            ): ByteArray? = null
+
+            override fun exchangeTlsReusable(
+                connectIp: String,
+                port: Int,
+                sniHost: String,
+                isIpLiteral: Boolean,
+                timeoutMs: Int,
+                session: (input: InputStream, write: (ByteArray) -> Unit) -> TlsExchangeResult
+            ): ByteArray? {
+                val payload = ("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n" +
+                    "Content-Length: ${dnsBody.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII) +
+                    dnsBody
+                val res = session(ByteArrayInputStream(payload)) { }
+                capturedCanReuse = res.canReuse
+                return res.response
+            }
+        }
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.DOH,
+            primary = DnsEndpoint.parse("https://1.1.1.1/dns-query", DnsProtocol.DOH)!!
+        )
+        val resp = TunnelDnsResolver(cfg, transport).forwardRawQuery(query)
+        assertArrayEquals(dnsBody, resp)
+        assertEquals(false, capturedCanReuse)
+    }
+
+    @Test
+    fun doh_http10DisablesKeepAliveReuse() {
+        val query = DnsWireCodec.buildQuery("http10.example", DnsWireCodec.TYPE_A, txId = 0x5556)
+        val dnsBody = buildAResponse(query, "198.51.100.89")
+        var capturedCanReuse: Boolean? = null
+        val transport = object : TunnelDnsTransport {
+            override fun exchangeUdp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? = null
+            override fun exchangeTcp(host: String, port: Int, query: ByteArray, timeoutMs: Int): ByteArray? = null
+            override fun exchangeTls(
+                connectIp: String,
+                port: Int,
+                sniHost: String,
+                isIpLiteral: Boolean,
+                timeoutMs: Int,
+                session: (input: InputStream, write: (ByteArray) -> Unit) -> ByteArray?
+            ): ByteArray? = null
+
+            override fun exchangeTlsReusable(
+                connectIp: String,
+                port: Int,
+                sniHost: String,
+                isIpLiteral: Boolean,
+                timeoutMs: Int,
+                session: (input: InputStream, write: (ByteArray) -> Unit) -> TlsExchangeResult
+            ): ByteArray? {
+                val payload = ("HTTP/1.0 200 OK\r\nContent-Type: application/dns-message\r\n" +
+                    "Content-Length: ${dnsBody.size}\r\n\r\n").toByteArray(Charsets.US_ASCII) +
+                    dnsBody
+                val res = session(ByteArrayInputStream(payload)) { }
+                capturedCanReuse = res.canReuse
+                return res.response
+            }
+        }
+        val cfg = DnsConfig(
+            protocol = DnsProtocol.DOH,
+            primary = DnsEndpoint.parse("https://1.1.1.1/dns-query", DnsProtocol.DOH)!!
+        )
+        val resp = TunnelDnsResolver(cfg, transport).forwardRawQuery(query)
+        assertArrayEquals(dnsBody, resp)
+        assertEquals(false, capturedCanReuse)
+    }
+
+    @Test
+    fun dnsWireCodec_rejectsNonZeroOpcodeTruncatedRrAndWrongQtype() {
+        val q = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0x4444)
+        val nonZeroOpcode = buildAResponse(q, "203.0.113.2").also {
+            it[2] = (0x80 or 0x08).toByte() // QR=1, OPCODE=1 (IQUERY)
+        }
+        assertNull(
+            DnsWireCodec.parseResponse(
+                nonZeroOpcode,
+                expectedTxId = 0x4444,
+                expectedDomain = "example.com",
+                expectedQtype = DnsWireCodec.TYPE_A,
+                expectedQclass = 1
+            )
+        )
+
+        // Truncate last byte of answer RDATA
+        val truncated = buildAResponse(q, "203.0.113.2").let { it.copyOf(it.size - 1) }
+        assertNull(DnsWireCodec.parseResponse(truncated, expectedTxId = 0x4444))
+
+        // Change answer RR type to AAAA (28) while expecting TYPE_A (1)
+        val wrongType = buildAResponse(q, "203.0.113.2").also {
+            it[q.size + 3] = 28 // type=AAAA (after 2-byte pointer 0xC0 0x0C)
+        }
+        val parsedWrongType = DnsWireCodec.parseResponse(
+            wrongType,
+            expectedTxId = 0x4444,
+            expectedDomain = "example.com",
+            expectedQtype = DnsWireCodec.TYPE_A,
+            expectedQclass = 1
+        )
+        // Must either return null (invalid RDLENGTH=4 for AAAA) or zero addresses
+        assertTrue(parsedWrongType == null || parsedWrongType.addresses.isEmpty())
+    }
+
+    @Test
+    fun isValidIpAddress_rejectsMalformedIpv6AndGarbageWithoutDns() {
+        assertTrue(com.eliyardo.omnia.settings.AppSettings.isValidIpAddress("1.1.1.1"))
+        assertTrue(com.eliyardo.omnia.settings.AppSettings.isValidIpAddress("2606:4700:4700::1111"))
+        assertTrue(com.eliyardo.omnia.settings.AppSettings.isValidIpAddress("::1"))
+        assertFalse(com.eliyardo.omnia.settings.AppSettings.isValidIpAddress(":::"))
+        assertFalse(com.eliyardo.omnia.settings.AppSettings.isValidIpAddress("1:2"))
+        assertFalse(com.eliyardo.omnia.settings.AppSettings.isValidIpAddress("..."))
+        assertFalse(com.eliyardo.omnia.settings.AppSettings.isValidIpAddress("999.1.1.1"))
     }
 }

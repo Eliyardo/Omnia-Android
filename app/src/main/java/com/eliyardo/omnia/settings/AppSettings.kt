@@ -12,11 +12,13 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.eliyardo.omnia.dns.DnsConfig
 import com.eliyardo.omnia.dns.DnsEndpoint
 import com.eliyardo.omnia.dns.DnsProtocol
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
@@ -115,22 +117,56 @@ class AppSettings(private val context: Context) {
         const val DEFAULT_HTTP_PORT = 10890
 
         private val IPV4_REGEX = Regex("^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$")
+        internal val PROXY_PASSWORD_AAD = "settings:proxy_password".toByteArray(Charsets.UTF_8)
+        internal val UPSTREAM_PROXY_PASSWORD_AAD = "settings:upstream_proxy_password".toByteArray(Charsets.UTF_8)
 
         /**
-         * Validates an IPv4 or IPv6 literal without performing any DNS lookup.
+         * Validates an IPv4 or IPv6 literal strictly without performing any DNS lookup.
          */
         fun isValidIpAddress(ip: String): Boolean {
             val trimmed = ip.trim()
             if (trimmed.isEmpty()) return false
             if (IPV4_REGEX.matches(trimmed)) return true
-            if (trimmed.contains(':') && trimmed.matches(Regex("^[0-9a-fA-F:.]+$"))) {
-                return try {
-                    java.net.InetAddress.getByName(trimmed) is java.net.Inet6Address
-                } catch (_: Exception) {
-                    false
+            if (!trimmed.contains(':')) return false
+            val platformCheck = try {
+                android.net.InetAddresses.isNumericAddress(trimmed)
+            } catch (_: Throwable) {
+                false
+            }
+            if (platformCheck) return true
+            return isValidIpv6LiteralPure(trimmed)
+        }
+
+        private fun isValidIpv6LiteralPure(input: String): Boolean {
+            if (input.contains('%')) {
+                val zone = input.substringAfter('%')
+                if (zone.isEmpty() || !zone.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '_' || it == '-' }) {
+                    return false
                 }
             }
-            return false
+            val zoneStripped = input.substringBefore('%')
+            if (zoneStripped.isEmpty()) return false
+            if (zoneStripped.contains(":::")) return false
+            val halves = zoneStripped.split("::")
+            if (halves.size > 2) return false
+            val leftParts = if (halves[0].isEmpty()) emptyList() else halves[0].split(':')
+            val rightParts = if (halves.size == 2 && halves[1].isNotEmpty()) halves[1].split(':') else emptyList()
+            val allParts = mutableListOf<String>().apply { addAll(leftParts); addAll(rightParts) }
+            if (allParts.isEmpty()) return halves.size == 2 // "::"
+            var groupCount = 0
+            for (i in allParts.indices) {
+                val p = allParts[i]
+                if (i == allParts.lastIndex && p.contains('.')) {
+                    if (!IPV4_REGEX.matches(p)) return false
+                    groupCount += 2
+                } else {
+                    if (p.isEmpty() || p.length > 4 || !p.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                        return false
+                    }
+                    groupCount += 1
+                }
+            }
+            return if (halves.size == 2) groupCount < 8 else groupCount == 8
         }
 
         /**
@@ -139,6 +175,9 @@ class AppSettings(private val context: Context) {
          * - `tcp://ip[:port]` -> Plain TCP (default :53)
          * - `domain[:port]` or `dot://host[:port]` or `tls://host[:port]` -> DoT (default :853)
          * - `https://host[:port][/path]` -> DoH (default :443, path /dns-query)
+         *
+         * `protocolId` and `bootstrapProtocolId` are retained only for API compatibility;
+         * syntax auto-detection is authoritative.
          *
          * Returns null when [provider] is [DNS_PROVIDER_SERVER] or when primary is blank/invalid.
          */
@@ -179,6 +218,8 @@ class AppSettings(private val context: Context) {
         }
     }
     
+    suspend fun readSnapshotPreferences(): Preferences = context.dataStore.data.first()
+
     val themeMode: Flow<String> = context.dataStore.data.map { it[THEME_MODE] ?: THEME_SYSTEM }
     val tunnelMode: Flow<String> = context.dataStore.data.map { it[TUNNEL_MODE] ?: TUNNEL_MODE_TUN }
     val socks5Port: Flow<Int> = context.dataStore.data.map { it[SOCKS5_PORT] ?: DEFAULT_SOCKS5_PORT }
@@ -188,8 +229,8 @@ class AppSettings(private val context: Context) {
     private val proxyPasswordResult: Flow<com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult> = context.dataStore.data
         .map { it[PROXY_PASSWORD] ?: "" }
         .distinctUntilChanged()
-        .map { raw -> com.eliyardo.omnia.security.KeystoreHelper.decryptWithResult(raw) }
-        .flowOn(kotlinx.coroutines.Dispatchers.IO)
+        .map { raw -> com.eliyardo.omnia.security.KeystoreHelper.decryptWithResultAndLegacyFallback(raw, PROXY_PASSWORD_AAD).first }
+        .flowOn(Dispatchers.IO)
     val proxyPassword: Flow<String> = proxyPasswordResult.map { res ->
         if (res is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success) res.decryptedText else ""
     }
@@ -237,8 +278,8 @@ class AppSettings(private val context: Context) {
     private val upstreamProxyPasswordResult: Flow<com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult> = context.dataStore.data
         .map { it[UPSTREAM_PROXY_PASSWORD] ?: "" }
         .distinctUntilChanged()
-        .map { raw -> com.eliyardo.omnia.security.KeystoreHelper.decryptWithResult(raw) }
-        .flowOn(kotlinx.coroutines.Dispatchers.IO)
+        .map { raw -> com.eliyardo.omnia.security.KeystoreHelper.decryptWithResultAndLegacyFallback(raw, UPSTREAM_PROXY_PASSWORD_AAD).first }
+        .flowOn(Dispatchers.IO)
     val upstreamProxyPassword: Flow<String> = upstreamProxyPasswordResult.map { res ->
         if (res is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success) res.decryptedText else ""
     }
@@ -261,10 +302,12 @@ class AppSettings(private val context: Context) {
     }
 
     suspend fun setSocks5Port(port: Int) {
+        if (port !in 1..65535) return
         context.dataStore.edit { it[SOCKS5_PORT] = port }
     }
     
     suspend fun setHttpPort(port: Int) {
+        if (port !in 1..65535) return
         context.dataStore.edit { it[HTTP_PORT] = port }
     }
     
@@ -277,23 +320,29 @@ class AppSettings(private val context: Context) {
     }
 
     suspend fun setProxyPassword(password: String) {
-        context.dataStore.edit {
-            it[PROXY_PASSWORD] = if (password.isNotEmpty()) {
-                com.eliyardo.omnia.security.KeystoreHelper.encrypt(password)
-            } else ""
-        }
+        val encrypted = if (password.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                com.eliyardo.omnia.security.KeystoreHelper.encrypt(password, aad = PROXY_PASSWORD_AAD)
+            }
+        } else ""
+        context.dataStore.edit { it[PROXY_PASSWORD] = encrypted }
     }
 
     suspend fun setProxyAuth(enabled: Boolean, username: String? = null, password: String? = null) {
+        val encrypted = password?.let { pw ->
+            if (pw.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    com.eliyardo.omnia.security.KeystoreHelper.encrypt(pw, aad = PROXY_PASSWORD_AAD)
+                }
+            } else ""
+        }
         context.dataStore.edit {
             it[PROXY_AUTH_ENABLED] = enabled
             if (username != null) {
                 it[PROXY_USERNAME] = username.trim()
             }
-            if (password != null) {
-                it[PROXY_PASSWORD] = if (password.isNotEmpty()) {
-                    com.eliyardo.omnia.security.KeystoreHelper.encrypt(password)
-                } else ""
+            if (encrypted != null) {
+                it[PROXY_PASSWORD] = encrypted
             }
         }
     }
@@ -333,7 +382,7 @@ class AppSettings(private val context: Context) {
     }
     
     suspend fun setReconnectDelay(seconds: Int) {
-        context.dataStore.edit { it[RECONNECT_DELAY_SECONDS] = seconds }
+        context.dataStore.edit { it[RECONNECT_DELAY_SECONDS] = seconds.coerceAtLeast(1) }
     }
     
     suspend fun setLogLevel(level: Int) {
@@ -345,7 +394,10 @@ class AppSettings(private val context: Context) {
     }
     
     suspend fun setAllowLan(enabled: Boolean) {
-        context.dataStore.edit { it[ALLOW_LAN] = enabled }
+        context.dataStore.edit {
+            it[ALLOW_LAN] = enabled
+            it[BIND_ADDRESS] = if (enabled) "0.0.0.0" else "127.0.0.1"
+        }
     }
     
     suspend fun setIpv6Enabled(enabled: Boolean) {
@@ -427,11 +479,16 @@ class AppSettings(private val context: Context) {
         context.dataStore.edit { it[BYPASS_LAN_TUN] = bypass }
     }
 
+    suspend fun setUpstreamProxyEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[UPSTREAM_PROXY_ENABLED] = enabled }
+    }
+
     suspend fun setUpstreamProxyHost(host: String) {
         context.dataStore.edit { it[UPSTREAM_PROXY_HOST] = host.trim() }
     }
 
     suspend fun setUpstreamProxyPort(port: Int) {
+        if (port !in 1..65535) return
         context.dataStore.edit { it[UPSTREAM_PROXY_PORT] = port }
     }
 
@@ -440,11 +497,12 @@ class AppSettings(private val context: Context) {
     }
 
     suspend fun setUpstreamProxyPassword(password: String) {
-        context.dataStore.edit {
-            it[UPSTREAM_PROXY_PASSWORD] = if (password.isNotEmpty()) {
-                com.eliyardo.omnia.security.KeystoreHelper.encrypt(password)
-            } else ""
-        }
+        val encrypted = if (password.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                com.eliyardo.omnia.security.KeystoreHelper.encrypt(password, aad = UPSTREAM_PROXY_PASSWORD_AAD)
+            }
+        } else ""
+        context.dataStore.edit { it[UPSTREAM_PROXY_PASSWORD] = encrypted }
     }
 
     suspend fun setUpstreamProxyAllowCleartext(allowCleartext: Boolean) {
@@ -459,16 +517,19 @@ class AppSettings(private val context: Context) {
         password: String? = null,
         allowCleartext: Boolean? = null
     ) {
+        val encrypted = password?.let { pw ->
+            if (pw.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    com.eliyardo.omnia.security.KeystoreHelper.encrypt(pw, aad = UPSTREAM_PROXY_PASSWORD_AAD)
+                }
+            } else ""
+        }
         context.dataStore.edit {
             it[UPSTREAM_PROXY_ENABLED] = enabled
             if (host != null) it[UPSTREAM_PROXY_HOST] = host.trim()
-            if (port != null) it[UPSTREAM_PROXY_PORT] = port
+            if (port != null && port in 1..65535) it[UPSTREAM_PROXY_PORT] = port
             if (username != null) it[UPSTREAM_PROXY_USERNAME] = username.trim()
-            if (password != null) {
-                it[UPSTREAM_PROXY_PASSWORD] = if (password.isNotEmpty()) {
-                    com.eliyardo.omnia.security.KeystoreHelper.encrypt(password)
-                } else ""
-            }
+            if (encrypted != null) it[UPSTREAM_PROXY_PASSWORD] = encrypted
             if (allowCleartext != null) it[UPSTREAM_PROXY_ALLOW_CLEARTEXT] = allowCleartext
         }
     }

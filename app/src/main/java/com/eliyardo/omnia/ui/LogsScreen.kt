@@ -1,9 +1,12 @@
 package com.eliyardo.omnia.ui
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -96,7 +99,13 @@ fun LogsScreen(
                                 return@IconButton
                             }
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cb.setPrimaryClip(ClipData.newPlainText("Omnia Logs", text))
+                            val clip = ClipData.newPlainText("Omnia Logs", text)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                clip.description.extras = PersistableBundle().apply {
+                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                }
+                            }
+                            cb.setPrimaryClip(clip)
                             Toast.makeText(context, "Logs copied to clipboard", Toast.LENGTH_SHORT).show()
                         }
                     ) {
@@ -120,7 +129,11 @@ fun LogsScreen(
                                 putExtra(Intent.EXTRA_SUBJECT, "Omnia Connection Logs")
                                 putExtra(Intent.EXTRA_TEXT, text)
                             }
-                            context.startActivity(Intent.createChooser(shareIntent, "Share Omnia Logs"))
+                            try {
+                                context.startActivity(Intent.createChooser(shareIntent, "Share Omnia Logs"))
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "No app available to share logs", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     ) {
                         Icon(Icons.Default.Share, contentDescription = "Share Logs")

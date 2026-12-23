@@ -25,6 +25,8 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "gradle"
         update-types: ["version-update:semver-major"]
+      - dependency-name: "gradle-wrapper"
+        update-types: ["version-update:semver-major"]
 
     # Group minor and patch updates into single consolidated PRs to prevent PR clutter
     groups:

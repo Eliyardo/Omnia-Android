@@ -73,7 +73,12 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(vpnConsentIntent) {
                 vpnConsentIntent?.let { intent ->
-                    vpnConsentLauncher.launch(intent)
+                    viewModel.clearVpnConsent()
+                    try {
+                        vpnConsentLauncher.launch(intent)
+                    } catch (_: Exception) {
+                        viewModel.clearPendingConsentConnect()
+                    }
                 }
             }
 

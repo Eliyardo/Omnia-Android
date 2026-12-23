@@ -20,11 +20,14 @@ class OmniaApp : Application() {
         fun writeCrashLog(context: android.content.Context, log: String) {
             try {
                 val crashFile = File(context.filesDir, CRASH_LOG_FILE)
-                val bytes = log.toByteArray(Charsets.UTF_8)
+                val sanitized = com.eliyardo.omnia.tunnel.TunnelLogBuffer.sanitizeMultiline(log)
+                val bytes = sanitized.toByteArray(Charsets.UTF_8)
                 val capped = if (bytes.size > MAX_CRASH_LOG_BYTES) {
-                    String(bytes, 0, MAX_CRASH_LOG_BYTES, Charsets.UTF_8)
+                    var end = MAX_CRASH_LOG_BYTES
+                    while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+                    String(bytes, 0, end, Charsets.UTF_8)
                 } else {
-                    log
+                    sanitized
                 }
                 crashFile.writeText(capped, Charsets.UTF_8)
             } catch (e: Exception) {
@@ -48,9 +51,11 @@ class OmniaApp : Application() {
                 throwable.printStackTrace(pw)
                 val stackTrace = sw.toString()
 
-                Log.e(TAG, "FATAL CRASH on thread ${thread.name}: $stackTrace")
+                val sanitizedTrace = com.eliyardo.omnia.tunnel.TunnelLogBuffer.sanitizeMultiline(stackTrace)
+                val sanitizedMsg = com.eliyardo.omnia.tunnel.TunnelLogBuffer.sanitize(throwable.message.orEmpty())
+                Log.e(TAG, "FATAL CRASH on thread ${thread.name}: $sanitizedTrace")
 
-                val logContent = "Thread: ${thread.name}\nTime: ${System.currentTimeMillis()}\nError: ${throwable.message}\n\n$stackTrace"
+                val logContent = "Thread: ${thread.name}\nTime: ${System.currentTimeMillis()}\nError: $sanitizedMsg\n\n$sanitizedTrace"
                 writeCrashLog(this@OmniaApp, logContent)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to save crash log", e)

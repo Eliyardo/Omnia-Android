@@ -35,7 +35,7 @@ class ProfileUpdateTest {
     }
 
     @Test
-    fun testUpdateRawContentSanitizesCrlfInjection() {
+    fun testUpdateRawContentRejectsCrlfInjection() {
         val originalOvpn = """
             client
             dev tun
@@ -46,25 +46,21 @@ class ProfileUpdateTest {
             </ca>
         """.trimIndent()
 
-        val maliciousUser = "admin\r\nredirect-gateway def1\r\ninjected-directive"
-        val maliciousPass = "secret\r\ninjected-password-directive"
-
-        val updated = ProfileManager.updateRawContent(
-            original = originalOvpn,
-            host = "vpn.example.com\r\ninjected-host-directive",
-            port = 1194,
-            proto = "udp",
-            username = maliciousUser,
-            password = maliciousPass
-        )
-
-        val configLines = updated.lines().map { it.trim() }
-
-        // Ensure CRLF was stripped so no separate injected directives exist
-        assertFalse("Injected host directive line must not exist", configLines.contains("injected-host-directive"))
-        assertFalse("Injected username directive line must not exist", configLines.contains("injected-directive"))
-        assertFalse("Injected redirect-gateway line must not exist", configLines.contains("redirect-gateway def1"))
-        assertFalse("Injected password directive line must not exist", configLines.contains("injected-password-directive"))
+        listOf(
+            { ProfileManager.updateRawContent(originalOvpn, "vpn.example.com\r\ninjected", 1194, "udp", null, null) },
+            { ProfileManager.updateRawContent(originalOvpn, "vpn.example.com", 1194, "udp", "admin\r\ninjected", "pass") },
+            { ProfileManager.updateRawContent(originalOvpn, "vpn.example.com", 1194, "udp", "admin", "secret\r\ninjected") },
+            { ProfileManager.updateRawContent(originalOvpn, "vpn.example.com", 1194, "udp", "admin", "pw</auth-user-pass >") },
+            { ProfileManager.updateRawContent(originalOvpn, "vpn.example.com", 0, "udp", null, null) },
+            { ProfileManager.updateRawContent(originalOvpn, "vpn.example.com", 70000, "udp", null, null) }
+        ).forEachIndexed { idx, block ->
+            try {
+                block()
+                fail("Expected IllegalArgumentException for case $idx")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        }
     }
 
     @Test(expected = IllegalArgumentException::class)
@@ -174,5 +170,38 @@ class ProfileUpdateTest {
         assertFalse(updatedPaired.contains("<secret_password"))
         assertTrue(updatedPaired.contains("remote vpn.example.com 443 tcp"))
         assertTrue(updatedPaired.contains("<new_secret"))
+    }
+
+    @Test
+    fun testUpdateRawContentPreservesInlineBlocksAndInlineAuthWhenUnchanged() {
+        val original = """
+            client
+            remote	old.example.com	1194	udp4
+            proto udp4
+            <ca>
+            remote inside.ca 9999
+            up /should/stay/inside/ca
+            </ca>
+            <auth-user-pass>
+            saveduser
+            savedpass
+            </auth-user-pass>
+        """.trimIndent()
+
+        val updated = ProfileManager.updateRawContent(
+            original = original,
+            host = "new.example.com",
+            port = 8443,
+            proto = "tcp4",
+            username = null,
+            password = null
+        )
+
+        assertTrue(updated.contains("remote new.example.com 8443 tcp4"))
+        assertTrue(updated.contains("proto tcp4"))
+        assertTrue("Directives inside <ca> must be untouched", updated.contains("remote inside.ca 9999"))
+        assertTrue("Directives inside <ca> must be untouched", updated.contains("up /should/stay/inside/ca"))
+        assertTrue("Inline auth block must be preserved verbatim when null/null", updated.contains("saveduser\nsavedpass"))
+        assertEquals(1, Regex("(?i)<auth-user-pass>").findAll(updated).count())
     }
 }

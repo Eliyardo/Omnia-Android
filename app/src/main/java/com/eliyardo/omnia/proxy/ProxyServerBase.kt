@@ -5,17 +5,21 @@ import com.eliyardo.omnia.dns.TunnelDnsResolver
 import com.eliyardo.omnia.settings.AppSettings
 import com.eliyardo.omnia.tunnel.TunnelEngine
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Shared lifecycle, concurrency, constant-time auth, and bidirectional relay
@@ -35,7 +39,9 @@ abstract class ProxyServerBase(
         const val BUFFER_SIZE = 32768
         const val CONNECT_TIMEOUT_MS = 30_000
         const val PRE_AUTH_TIMEOUT_MS = 5_000
-        const val RELAY_IDLE_TIMEOUT_MS = 900_000 // 15-minute idle timeout
+        const val RELAY_IDLE_TIMEOUT_MS = 900_000L // 15-minute bidirectional idle timeout
+        const val RELAY_READ_TICK_MS = 30_000      // 30s read tick to check bidirectional activity
+        const val SEND_BACKPRESSURE_WAIT_MS = 200L
         const val MAX_CONCURRENT_CONNECTIONS = 64
         const val POOL_THREADS = MAX_CONCURRENT_CONNECTIONS * 2 + 2
         const val RELAY_MAX_QUEUED_BYTES = RelayByteQueue.DEFAULT_MAX_BYTES
@@ -66,12 +72,20 @@ abstract class ProxyServerBase(
     protected suspend fun resolveTargetHost(host: String): String? {
         if (!remoteDns) {
             return try {
-                withContext(Dispatchers.IO) { java.net.InetAddress.getByName(host).hostAddress }
+                // lwIP is built IPv4-only (LWIP_IPV6=0); prefer an IPv4 record and reject IPv6-only results
+                withContext(Dispatchers.IO) {
+                    java.net.InetAddress.getAllByName(host)
+                        .firstOrNull { it is Inet4Address }
+                        ?.hostAddress
+                }
             } catch (_: Exception) {
                 null
             }
         }
-        if (AppSettings.isValidIpAddress(host)) return host
+        if (AppSettings.isValidIpAddress(host)) {
+            // Proxy mode lwIP stack is IPv4-only
+            return if (host.contains(':')) null else host
+        }
         val resolver = customDnsResolver ?: return host
         return withContext(Dispatchers.IO) { resolver.resolveDomain(host) }
     }
@@ -164,33 +178,42 @@ abstract class ProxyServerBase(
         connectedDeferred: CompletableDeferred<Boolean>,
         dataQueue: RelayByteQueue,
         connectionClosed: AtomicBoolean,
-        label: String
+        label: String,
+        sendReadySignal: Channel<Unit>? = null
     ): TunnelEngine.TunnelConnectionCallback = object : TunnelEngine.TunnelConnectionCallback {
         override fun onConnected(connId: Int) {
             connectedDeferred.complete(true)
         }
 
         override fun onDataReceived(connId: Int, data: ByteArray, offset: Int, length: Int) {
+            if (offset < 0 || length < 0 || offset > data.size - length || length == 0) return
             val copy = data.copyOfRange(offset, offset + length)
             val queued = dataQueue.trySend(copy)
             if (!queued && !connectionClosed.get()) {
                 Log.w(tag, "$label relay byte queue full (>${dataQueue.maxBytes} B) or closed (connId=$connId); aborting connection")
                 connectionClosed.set(true)
                 dataQueue.closeAndDrain()
+                sendReadySignal?.trySend(Unit)
                 tunnelEngine.closeConnection(connId)
                 try { clientSocket.close() } catch (_: Exception) {}
             }
         }
 
+        override fun onSendReady(connId: Int) {
+            sendReadySignal?.trySend(Unit)
+        }
+
         override fun onConnectionClosed(connId: Int, reason: String) {
             connectionClosed.set(true)
             if (!connectedDeferred.isCompleted) connectedDeferred.complete(false)
+            sendReadySignal?.trySend(Unit)
             dataQueue.close()
         }
 
         override fun onError(connId: Int, error: String) {
             connectionClosed.set(true)
             if (!connectedDeferred.isCompleted) connectedDeferred.complete(false)
+            sendReadySignal?.trySend(Unit)
             dataQueue.close()
         }
     }
@@ -201,53 +224,133 @@ abstract class ProxyServerBase(
         clientOutput: OutputStream,
         connId: Int,
         dataQueue: RelayByteQueue,
-        connectionClosed: AtomicBoolean
+        connectionClosed: AtomicBoolean,
+        sendReadySignal: Channel<Unit> = Channel(Channel.CONFLATED)
     ) {
         try {
+            relayStreams(
+                clientInput = clientInput,
+                clientOutput = clientOutput,
+                dataQueue = dataQueue,
+                connectionClosed = connectionClosed,
+                sendReadySignal = sendReadySignal,
+                isActiveServer = { running.get() },
+                idleTimeoutMs = RELAY_IDLE_TIMEOUT_MS,
+                sendFn = { buf, off, len -> tunnelEngine.sendData(connId, buf, off, len) },
+                shutdownWriteFn = { tunnelEngine.shutdownWrite(connId) },
+                ackFn = { len -> tunnelEngine.acknowledgeData(connId, len) },
+                abortCloseFn = {
+                    tunnelEngine.closeConnection(connId)
+                    try { clientSocket.close() } catch (_: Exception) {}
+                },
+                closeSocketFn = {
+                    try { clientSocket.close() } catch (_: Exception) {}
+                },
+                dispatcher = proxyDispatcher
+            )
+        } finally {
+            sendReadySignal.close()
+            tunnelEngine.closeConnection(connId)
+        }
+    }
+
+    internal suspend fun relayStreams(
+        clientInput: InputStream,
+        clientOutput: OutputStream,
+        dataQueue: RelayByteQueue,
+        connectionClosed: AtomicBoolean,
+        sendReadySignal: Channel<Unit>,
+        isActiveServer: () -> Boolean,
+        idleTimeoutMs: Long,
+        sendFn: (ByteArray, Int, Int) -> Int,
+        shutdownWriteFn: () -> Unit,
+        ackFn: (Int) -> Unit,
+        abortCloseFn: () -> Unit,
+        closeSocketFn: () -> Unit,
+        dispatcher: CoroutineDispatcher
+    ) {
+        val idleTimeoutNs = idleTimeoutMs.coerceAtMost(Long.MAX_VALUE / 1_000_000L) * 1_000_000L
+        val lastActivityTimeNs = AtomicLong(System.nanoTime())
+        try {
             coroutineScope {
-                val clientToTunnel = launch(proxyDispatcher) {
+                val clientToTunnel = launch(dispatcher) {
                     var failed = false
                     try {
                         val buffer = ByteArray(BUFFER_SIZE)
-                        while (!connectionClosed.get() && running.get()) {
-                            val read = clientInput.read(buffer)
-                            if (read <= 0) break
-                            val sent = tunnelEngine.sendData(connId, buffer, 0, read)
-                            if (sent < 0) {
-                                Log.w(tag, "sendData failed / buffer overflow; closing conn $connId")
-                                failed = true
-                                break
+                        while (isActive && !connectionClosed.get() && isActiveServer()) {
+                            val read = try {
+                                clientInput.read(buffer)
+                            } catch (_: SocketTimeoutException) {
+                                if (!isActive || connectionClosed.get() || !isActiveServer()) break
+                                // Only abort when BOTH directions have been idle past idleTimeoutMs
+                                if (System.nanoTime() - lastActivityTimeNs.get() > idleTimeoutNs) {
+                                    Log.d(tag, "Relay idle timeout exceeded in both directions")
+                                    failed = true
+                                    break
+                                }
+                                continue
                             }
+                            if (read <= 0) break
+                            lastActivityTimeNs.set(System.nanoTime())
+                            var offset = 0
+                            while (offset < read && isActive && !connectionClosed.get() && isActiveServer()) {
+                                val sent = sendFn(buffer, offset, read - offset)
+                                when {
+                                    sent > 0 -> {
+                                        offset += sent
+                                        lastActivityTimeNs.set(System.nanoTime())
+                                    }
+                                    sent == 0 -> {
+                                        if (System.nanoTime() - lastActivityTimeNs.get() > idleTimeoutNs) {
+                                            Log.d(tag, "Relay backpressure idle timeout exceeded")
+                                            failed = true
+                                            break
+                                        }
+                                        // Real backpressure: wait for lwIP tcpSentCb signal (or 200ms safety tick)
+                                        withTimeoutOrNull(SEND_BACKPRESSURE_WAIT_MS) {
+                                            sendReadySignal.receive()
+                                        }
+                                    }
+                                    else -> {
+                                        Log.w(tag, "sendData failed; closing relay")
+                                        failed = true
+                                        break
+                                    }
+                                }
+                            }
+                            if (failed) break
                         }
                     } catch (_: IOException) {
                         failed = true
                     } finally {
-                        // On clean client EOF (TCP half-close), let tunnelToClient finish draining server response.
-                        // On error/RST/timeout, close dataQueue + socket too so tunnelToClient.join() never deadlocks.
                         if (failed) {
                             connectionClosed.set(true)
                             dataQueue.closeAndDrain()
-                            tunnelEngine.closeConnection(connId)
-                            try { clientSocket.close() } catch (_: Exception) {}
+                            abortCloseFn()
+                        } else if (!connectionClosed.get() && isActiveServer()) {
+                            // Clean client EOF: flush buffered upload bytes and send TCP FIN TX while
+                            // allowing tunnelToClient to finish draining the server response.
+                            shutdownWriteFn()
                         }
                     }
                 }
 
-                val tunnelToClient = launch(proxyDispatcher) {
+                val tunnelToClient = launch(dispatcher) {
                     try {
                         dataQueue.consumeEach { data ->
                             clientOutput.write(data)
                             clientOutput.flush()
-                            tunnelEngine.acknowledgeData(connId, data.size)
+                            lastActivityTimeNs.set(System.nanoTime())
+                            ackFn(data.size)
                         }
                     } catch (_: IOException) {
                         // Client disconnected
                     } finally {
-                        try { clientSocket.close() } catch (_: Exception) {}
+                        connectionClosed.set(true)
+                        closeSocketFn()
                     }
                 }
 
-                // Wait for the server->client direction to finish (or client error/disconnect closing socket)
                 tunnelToClient.join()
                 clientToTunnel.cancel()
             }
@@ -255,7 +358,6 @@ abstract class ProxyServerBase(
             Log.d(tag, "Relay ended: ${e.message}")
         } finally {
             dataQueue.closeAndDrain()
-            tunnelEngine.closeConnection(connId)
         }
     }
 }

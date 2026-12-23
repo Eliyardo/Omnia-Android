@@ -1,5 +1,7 @@
 package com.eliyardo.omnia.profile
 
+import java.util.Locale
+
 class OvpnParser {
 
     companion object {
@@ -9,18 +11,15 @@ class OvpnParser {
             "auth-user-pass"
         )
 
-        private val SECURITY_CRITICAL_DIRECTIVES = setOf(
-            "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2",
-            "verify-x509-name", "remote-cert-tls", "tls-version-min",
-            "cipher", "data-ciphers", "data-ciphers-fallback", "auth", "ncp-ciphers"
-        )
-
         val UNSUPPORTED_DIRECTIVES = setOf(
             "up", "down", "ipchange", "route-up", "route-pre-down",
             "client-connect", "client-disconnect", "learn-address",
             "auth-user-pass-verify", "tls-verify", "script-security",
-            "plugin", "socks-proxy", "http-proxy",
-            "iproute", "ifconfig-pool-persist"
+            "plugin", "socks-proxy", "socks-proxy-retry", "http-proxy",
+            "http-proxy-user-pass", "iproute", "ifconfig-pool-persist",
+            "config", "crl-verify", "setenv", "setenv-safe", "management",
+            "log", "log-append", "status", "writepid", "dns-updown",
+            "tls-crypt-v2-verify"
         )
 
         private val IGNORED_FOR_PROXY_MODE = setOf(
@@ -50,6 +49,7 @@ class OvpnParser {
         val inlineAuthLines = mutableListOf<String>()
 
         var hasCa = false
+        var hasPkcs12 = false
         var hasCert = false
         var hasKey = false
         var hasTlsAuth = false
@@ -60,6 +60,10 @@ class OvpnParser {
         var hasRemoteCertTls = false
         var hasVerifyX509Name = false
         var inInlineBlock = false
+        var inConnectionBlock = false
+        var connectionBlockIndex = 0
+        var hasCaContent = false
+        var hasPkcs12Content = false
         var currentInlineTag = ""
         val caContentBuilder = StringBuilder()
 
@@ -72,10 +76,19 @@ class OvpnParser {
                 continue
             }
 
-            // Handle inline block boundaries (ignore '<tag>' lines inside an already-open inline block)
-            if (!inInlineBlock && trimmed.startsWith("<") && !trimmed.startsWith("</")) {
+            // Handle <connection>...</connection> blocks without entering inline mode,
+            // so nested remote/port/proto/etc. directives are still parsed properly.
+            if (!inInlineBlock && trimmed.startsWith("<") && !trimmed.startsWith("</") && trimmed.endsWith(">")) {
                 sanitizedLines.add(line)
-                val tag = trimmed.removePrefix("<").removeSuffix(">").trim().lowercase()
+                val tag = trimmed.removePrefix("<").removeSuffix(">").trim().lowercase(Locale.ROOT)
+                if (tag == "connection") {
+                    if (inConnectionBlock) {
+                        warnings.add("Nested '<connection>' block is not supported by OpenVPN")
+                    }
+                    inConnectionBlock = true
+                    connectionBlockIndex++
+                    continue
+                }
                 if (tag in INLINE_TAGS) {
                     inInlineBlock = true
                     currentInlineTag = tag
@@ -84,6 +97,7 @@ class OvpnParser {
                             hasCa = true
                             caContentBuilder.clear()
                         }
+                        "pkcs12" -> hasPkcs12 = true
                         "cert" -> hasCert = true
                         "key" -> hasKey = true
                         "tls-auth" -> hasTlsAuth = true
@@ -97,30 +111,34 @@ class OvpnParser {
                 continue
             }
 
-            if (trimmed.startsWith("</")) {
-                val closeTag = trimmed.removePrefix("</").removeSuffix(">").trim().lowercase()
-                sanitizedLines.add(line)
-                if (!inInlineBlock || closeTag != currentInlineTag) {
-                    warnings.add("Unexpected or mismatched closing tag '</$closeTag>'")
-                    continue
-                }
-                if (currentInlineTag == "auth-user-pass") {
-                    if (inlineAuthLines.isNotEmpty()) {
-                        inlineUsername = inlineAuthLines.getOrNull(0)
-                        inlinePassword = inlineAuthLines.getOrNull(1) ?: ""
+            if (inInlineBlock) {
+                if (trimmed.startsWith("</") && trimmed.endsWith(">")) {
+                    val closeTag = trimmed.removePrefix("</").removeSuffix(">").trim().lowercase(Locale.ROOT)
+                    if (closeTag == currentInlineTag) {
+                        sanitizedLines.add(line)
+                        if (currentInlineTag == "auth-user-pass" && inlineAuthLines.isNotEmpty()) {
+                            inlineUsername = inlineAuthLines.getOrNull(0)
+                            inlinePassword = inlineAuthLines.getOrNull(1) ?: ""
+                        }
+                        inInlineBlock = false
+                        currentInlineTag = ""
+                        continue
                     }
                 }
-                inInlineBlock = false
-                currentInlineTag = ""
-                continue
-            }
-
-            if (inInlineBlock) {
+                // Preserve all non-matching lines verbatim (e.g. inline passwords starting with "</")
                 sanitizedLines.add(line)
-                if (currentInlineTag == "auth-user-pass" && trimmed.isNotEmpty()) {
-                    inlineAuthLines.add(trimmed)
+                if (currentInlineTag == "auth-user-pass") {
+                    if (inlineAuthLines.isEmpty()) {
+                        if (trimmed.isNotEmpty()) inlineAuthLines.add(trimmed)
+                    } else if (inlineAuthLines.size == 1) {
+                        // Preserve password whitespace verbatim (strip only trailing CR)
+                        inlineAuthLines.add(line.trimEnd('\r'))
+                    }
                 } else if (currentInlineTag == "ca" && trimmed.isNotEmpty()) {
+                    hasCaContent = true
                     caContentBuilder.append(trimmed).append("\n")
+                } else if (currentInlineTag == "pkcs12" && trimmed.isNotEmpty()) {
+                    hasPkcs12Content = true
                 } else if (currentInlineTag == "key" &&
                     !trimmed.startsWith("#") &&
                     !trimmed.startsWith(";") &&
@@ -132,9 +150,24 @@ class OvpnParser {
                 continue
             }
 
-            // Parse directives
+            if (trimmed.startsWith("</") && trimmed.endsWith(">")) {
+                val closeTag = trimmed.removePrefix("</").removeSuffix(">").trim().lowercase(Locale.ROOT)
+                sanitizedLines.add(line)
+                if (closeTag == "connection") {
+                    if (!inConnectionBlock) {
+                        warnings.add("Unexpected or mismatched closing tag '</connection>'")
+                    } else {
+                        inConnectionBlock = false
+                    }
+                } else {
+                    warnings.add("Unexpected or mismatched closing tag '</$closeTag>'")
+                }
+                continue
+            }
+
+            // Parse directives (strip optional OpenVPN "--" CLI prefix)
             val parts = trimmed.split("\\s+".toRegex())
-            val directive = parts[0].lowercase()
+            val directive = parts[0].removePrefix("--").lowercase(Locale.ROOT)
 
             if (directive in UNSUPPORTED_DIRECTIVES) {
                 unsupported.add(directive)
@@ -150,14 +183,18 @@ class OvpnParser {
                     if (remoteHost.isEmpty()) {
                         if (parts.size >= 2) remoteHost = parts[1]
                         if (parts.size >= 3) remotePort = parts[2].toIntOrNull() ?: 1194
-                        if (parts.size >= 4) protocol = parts[3].lowercase()
+                        if (parts.size >= 4) protocol = parts[3].lowercase(Locale.ROOT)
                     }
                 }
                 "proto" -> {
-                    if (parts.size >= 2) protocol = parts[1].lowercase().removeSuffix("-client")
+                    if (!inConnectionBlock || connectionBlockIndex <= 1) {
+                        if (parts.size >= 2) protocol = parts[1].lowercase(Locale.ROOT).removeSuffix("-client")
+                    }
                 }
                 "port" -> {
-                    if (parts.size >= 2) remotePort = parts[1].toIntOrNull() ?: 1194
+                    if (!inConnectionBlock || connectionBlockIndex <= 1) {
+                        if (parts.size >= 2) remotePort = parts[1].toIntOrNull() ?: 1194
+                    }
                 }
                 "auth-user-pass" -> {
                     hasAuth = true
@@ -244,21 +281,33 @@ class OvpnParser {
         if (inInlineBlock) {
             errors.add("Unclosed inline block '<$currentInlineTag>'")
         }
+        if (inConnectionBlock) {
+            errors.add("Unclosed '<connection>' block")
+        }
 
         // Validation
         if (remoteHost.isEmpty()) {
             errors.add("No 'remote' directive found - cannot determine VPN server")
         }
 
-        if (!hasCa) {
+        if (!hasCa && !hasPkcs12) {
             errors.add("No CA certificate found - server certificate cannot be verified")
+        } else if (hasCa && !hasCaContent && !hasPkcs12Content) {
+            errors.add("Embedded <ca> block is empty - server certificate cannot be verified")
+        } else if (hasPkcs12 && !hasPkcs12Content && !hasCaContent) {
+            errors.add("Embedded <pkcs12> block is empty")
+        }
+
+        if (remotePort !in 1..65535) {
+            errors.add("Invalid remote port: $remotePort (must be 1–65535)")
         }
 
         if (!hasRemoteCertTls && !hasVerifyX509Name) {
             warnings.add("Profile does not specify 'remote-cert-tls server' or 'verify-x509-name'; MITM verification is weakened")
         }
 
-        if (!protocol.startsWith("udp") && !protocol.startsWith("tcp")) {
+        val validProtocols = setOf("udp", "tcp", "udp4", "tcp4", "udp6", "tcp6", "udp-client", "tcp-client")
+        if (protocol !in validProtocols) {
             errors.add("Unsupported protocol: $protocol")
         }
 
@@ -284,6 +333,7 @@ class OvpnParser {
                 inlineUsername = inlineUsername,
                 inlinePassword = inlinePassword,
                 hasCa = hasCa,
+                hasPkcs12 = hasPkcs12,
                 hasCert = hasCert,
                 hasKey = hasKey,
                 hasTlsAuth = hasTlsAuth,
@@ -302,32 +352,41 @@ class OvpnParser {
 
     private fun computeCaFingerprint(caPem: String): String? {
         return try {
-            // If certificate bundle contains multiple certs, isolate the first certificate block
             val beginTag = "-----BEGIN CERTIFICATE-----"
             val endTag = "-----END CERTIFICATE-----"
-            val firstCert = if (caPem.contains(beginTag) && caPem.contains(endTag)) {
-                val start = caPem.indexOf(beginTag) + beginTag.length
-                val end = caPem.indexOf(endTag, start)
-                if (end > start) caPem.substring(start, end) else caPem
-            } else {
-                caPem
-            }
-            val clean = firstCert
-                .replace(beginTag, "")
-                .replace(endTag, "")
-                .replace("\\s+".toRegex(), "")
-            if (clean.isEmpty()) return null
-            val bytes = (try {
-                android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
-            } catch (_: Throwable) {
-                null
-            }) ?: try {
-                java.util.Base64.getDecoder().decode(clean)
-            } catch (_: Throwable) {
-                return null
-            }
+            // Hash all certificates in a bundle so an appended rogue CA always changes the fingerprint
             val md = java.security.MessageDigest.getInstance("SHA-256")
-            val digest = md.digest(bytes)
+            var searchFrom = 0
+            var certCount = 0
+            while (true) {
+                val start = caPem.indexOf(beginTag, searchFrom)
+                if (start < 0) break
+                val bodyStart = start + beginTag.length
+                val end = caPem.indexOf(endTag, bodyStart)
+                if (end <= bodyStart) break
+                val clean = caPem.substring(bodyStart, end).replace("\\s+".toRegex(), "")
+                if (clean.isNotEmpty()) {
+                    val bytes = (try {
+                        android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
+                    } catch (_: Throwable) {
+                        null
+                    }) ?: java.util.Base64.getDecoder().decode(clean)
+                    md.update(bytes)
+                    certCount++
+                }
+                searchFrom = end + endTag.length
+            }
+            if (certCount == 0) {
+                val clean = caPem.replace(beginTag, "").replace(endTag, "").replace("\\s+".toRegex(), "")
+                if (clean.isEmpty()) return null
+                val bytes = (try {
+                    android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
+                } catch (_: Throwable) {
+                    null
+                }) ?: java.util.Base64.getDecoder().decode(clean)
+                md.update(bytes)
+            }
+            val digest = md.digest()
             digest.joinToString(":") { "%02X".format(it) }
         } catch (_: Exception) {
             null

@@ -38,6 +38,7 @@ class OmniaTileService : TileService() {
     private var isBound = false
     private var bindRequested = false
     private var stateCollectJob: Job? = null
+    private var clickJob: Job? = null
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -54,6 +55,8 @@ class OmniaTileService : TileService() {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            stateCollectJob?.cancel()
+            stateCollectJob = null
             proxyService = null
             isBound = false
             updateTileState(TunnelState.Disconnected)
@@ -64,12 +67,16 @@ class OmniaTileService : TileService() {
         super.onStartListening()
         if (!bindRequested) {
             try {
+                // Bind without BIND_AUTO_CREATE so opening Quick Settings never boots libomnia when idle
                 val intent = Intent(this, ProxyVpnService::class.java)
-                bindRequested = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+                bindRequested = bindService(intent, serviceConnection, 0)
             } catch (e: Exception) {
                 bindRequested = false
                 Log.w(TAG, "Could not bind to service in onStartListening", e)
             }
+        }
+        if (!isBound) {
+            updateTileState(TunnelState.Disconnected)
         }
     }
 
@@ -93,22 +100,29 @@ class OmniaTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        if (clickJob?.isActive == true) return
         val currentService = proxyService
+        val currentState = currentService?.tunnelEngine?.state?.value
+        val shouldDisconnect = currentService != null &&
+            (currentState is TunnelState.Connected ||
+                currentState is TunnelState.Connecting ||
+                currentState is TunnelState.Reconnecting ||
+                currentState is TunnelState.Paused ||
+                currentService.isKillSwitchBlockingActive())
 
-        if (currentService != null && currentService.tunnelEngine.state.value !is TunnelState.Disconnected) {
-            // Currently connected or connecting -> Disconnect
+        if (shouldDisconnect) {
             val disconnectIntent = ProxyVpnService.createDisconnectIntent(this)
             try {
                 startService(disconnectIntent)
+                updateTileState(TunnelState.Disconnected)
             } catch (e: Exception) {
                 Log.e(TAG, "Error starting disconnect intent", e)
             }
-            updateTileState(TunnelState.Disconnected)
             return
         }
 
-        // Currently disconnected -> Connect with active profile
-        serviceScope.launch {
+        // Currently disconnected or non-blocking Error -> Connect with active profile
+        clickJob = serviceScope.launch {
             val (active, isTun) = withContext(Dispatchers.IO) {
                 profileManager.awaitLoaded()
                 val active = profileManager.activeProfile.value
@@ -135,9 +149,18 @@ class OmniaTileService : TileService() {
                 return@launch
             }
 
-            val savedCreds = withContext(Dispatchers.IO) {
-                CredentialStore.getInstance(applicationContext).load(active.id)
+            val credsRes = withContext(Dispatchers.IO) {
+                CredentialStore.getInstance(applicationContext).loadWithResult(active.id)
             }
+            if (credsRes is CredentialStore.LoadResult.DecryptError) {
+                val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                launchActivityAndCollapseTile(launchIntent)
+                Toast.makeText(applicationContext, "Saved credentials unreadable. Please re-enter in Omnia.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val savedCreds = (credsRes as? CredentialStore.LoadResult.Found)?.credentials
             val effectiveUser = active.inlineUsername?.takeIf { it.isNotBlank() } ?: savedCreds?.username
             val effectivePass = active.inlinePassword?.takeIf { it.isNotEmpty() } ?: savedCreds?.password
             val effectiveKeyPass = savedCreds?.privateKeyPassword?.takeIf { it.isNotEmpty() }

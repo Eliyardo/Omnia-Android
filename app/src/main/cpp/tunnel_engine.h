@@ -35,6 +35,7 @@ struct TunnelCallbacks {
     jmethodID onVpnStateChanged = nullptr;
     jmethodID onTunnelConnected = nullptr;
     jmethodID onTunnelDataReceived = nullptr;
+    jmethodID onTunnelSendReady = nullptr;
     jmethodID onTunnelUdpDataReceived = nullptr;
     jmethodID onTunnelConnectionClosed = nullptr;
     jmethodID onStatsUpdated = nullptr;
@@ -49,9 +50,10 @@ struct TunnelCallbacks {
 
     JNIEnv* getEnv();
     void log(int level, const char* fmt, ...);
-    void stateChanged(int state, const std::string& message);
+    void stateChanged(int state, const std::string& eventName, const std::string& message);
     void tunnelConnected(int connId, long callbackId);
     void tunnelDataReceived(int connId, long callbackId, const uint8_t* data, int length);
+    void tunnelSendReady(int connId, long callbackId);
     void tunnelUdpDataReceived(int connId, long callbackId, const std::string& remoteHost, int remotePort, const uint8_t* data, int length);
     void tunnelConnectionClosed(int connId, long callbackId, const std::string& reason);
     void statsUpdated(uint64_t bytesIn, uint64_t bytesOut);
@@ -97,6 +99,9 @@ struct TunnelConnection {
     std::atomic<bool> connected{false};
     std::atomic<bool> closing{false};
     std::atomic<bool> tcpAborted{false};
+    std::atomic<bool> waitingForSendSpace{false};
+    std::atomic<bool> shutdownWritePending{false};
+    std::atomic<bool> writeShutdownDone{false};
 
     long callbackId = 0;
 };
@@ -122,7 +127,7 @@ public:
                 int upstreamProxyPort = 0,
                 const std::string& upstreamProxyUser = "",
                 const std::string& upstreamProxyPass = "",
-                bool upstreamProxyAllowCleartext = true,
+                bool upstreamProxyAllowCleartext = false,
                 bool interceptDns = false,
                 const std::string& privateKeyPassword = "",
                 const std::string& challengeResponse = "",
@@ -131,6 +136,7 @@ public:
     void disconnect();
     void pause(const std::string& reason);
     void resume();
+    void reconnectCore();
     void destroy();
     void cancelPendingDns();
     void setCustomDns(const std::string& dns1, const std::string& dns2);
@@ -138,6 +144,7 @@ public:
     int openConnection(const std::string& host, int port, long callbackId);
     int sendData(int connId, const uint8_t* data, int offset, int length);
     void acknowledgeData(int connId, int length);
+    void shutdownWrite(int connId);
     void closeConnection(int connId);
 
     int openUdpConnection(long callbackId);
@@ -149,6 +156,7 @@ public:
     /* Called by lwIP callbacks */
     void onLwipConnected(int connId);
     void onLwipDataReceived(int connId, const uint8_t* data, int length);
+    void onLwipSendReady(int connId);
     void onLwipUdpReceived(int connId, const std::string& remoteHost, int remotePort, const uint8_t* data, int length);
     void onLwipConnectionClosed(int connId, const std::string& reason);
     void onLwipError(int connId, const std::string& error);
@@ -189,6 +197,8 @@ private:
     int dnsShimWakeFd = -1;      /* non-blocking eventfd waking dnsShimLoop for worker replies */
     std::atomic<int> tunRealFd{-1}; /* real Android tun0 dup fd owned and closed by shim */
     std::mutex shimOutMutex;
+    std::deque<std::vector<uint8_t>> dnsReplyToRealQueue;
+    size_t dnsReplyToRealBytes = 0;
     std::deque<std::vector<uint8_t>> shimToRealQueue;
     size_t shimToRealBytes = 0;
     std::mutex dnsShimMutex;
@@ -200,7 +210,7 @@ private:
     std::vector<std::thread> dnsWorkerThreads;
     void dnsShimLoop(int realFd, int shimFd, int wakeFd);
     void dnsWorkerLoop();
-    bool enqueueShimToReal(int expectedRealFd, std::vector<uint8_t> pkt, bool notifyWakeFd = true);
+    bool enqueueShimToReal(int expectedRealFd, std::vector<uint8_t> pkt, bool notifyWakeFd = true, bool highPriority = false);
     void shutdownDnsShimSockets();
     void stopDnsShim();
     void stopDnsShimLocked();

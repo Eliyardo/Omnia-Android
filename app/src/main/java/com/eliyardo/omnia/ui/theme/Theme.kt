@@ -3,12 +3,17 @@
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 // Dedicated Tunnel Status Accents
 val StatusConnectedGreen = Color(0xFF00E676)
+val StatusConnectedGreenLight = Color(0xFF157F3D) // >= 5:1 contrast on light surfaces (WCAG AA)
 val StatusConnectingAmber = Color(0xFFFFB300)
 val StatusErrorRed = Color(0xFFFF3B30)
+
+val LocalStatusConnectedGreen = staticCompositionLocalOf { StatusConnectedGreen }
 
 // Dominant AMOLED Black palette (Black, White, Grey with Green/Red status accents)
 private val DarkAmoledColorScheme = darkColorScheme(
@@ -78,9 +83,12 @@ fun OmniaTheme(
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkAmoledColorScheme else LightMonochromeColorScheme
+    val connectedGreen = if (darkTheme) StatusConnectedGreen else StatusConnectedGreenLight
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        content = content
-    )
+    CompositionLocalProvider(LocalStatusConnectedGreen provides connectedGreen) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            content = content
+        )
+    }
 }

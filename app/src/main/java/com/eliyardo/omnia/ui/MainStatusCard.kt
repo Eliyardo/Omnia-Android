@@ -34,7 +34,7 @@ import com.eliyardo.omnia.service.VpnNotificationHelper
 import com.eliyardo.omnia.settings.AppSettings
 import com.eliyardo.omnia.tunnel.TunnelEngine
 import com.eliyardo.omnia.tunnel.TunnelState
-import com.eliyardo.omnia.ui.theme.StatusConnectedGreen
+import com.eliyardo.omnia.ui.theme.LocalStatusConnectedGreen
 import kotlinx.coroutines.delay
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -51,6 +51,7 @@ fun BottomStatusCard(
     val splitEnabled by viewModel.settings.splitTunnelEnabled.collectAsState(initial = false)
     val selectedApps by viewModel.settings.splitTunnelApps.collectAsState(initial = emptySet())
     val connectionInfo by viewModel.connectionInfo.collectAsState()
+    val connectedGreen = LocalStatusConnectedGreen.current
 
     // Fixed height container permanently locks the vertical layout against any jumps
     Box(
@@ -113,7 +114,7 @@ fun BottomStatusCard(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(StatusConnectedGreen)
+                                    .background(connectedGreen)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             val sessionLabel = connectionInfo?.let { ci ->
@@ -133,7 +134,7 @@ fun BottomStatusCard(
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
-                                color = StatusConnectedGreen
+                                color = connectedGreen
                             )
                             IconButton(
                                 onClick = onRetry,
@@ -158,13 +159,13 @@ fun BottomStatusCard(
                                 modifier = Modifier
                                     .size(32.dp)
                                     .clip(CircleShape)
-                                    .background(StatusConnectedGreen.copy(alpha = 0.15f)),
+                                    .background(connectedGreen.copy(alpha = 0.15f)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     Icons.Default.ArrowDownward,
                                     contentDescription = "Received",
-                                    tint = StatusConnectedGreen,
+                                    tint = connectedGreen,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -187,7 +188,7 @@ fun BottomStatusCard(
                                         text = formatSpeed(trafficStats.bytesInPerSec),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
-                                        color = StatusConnectedGreen
+                                        color = connectedGreen
                                     )
                                 }
                             }

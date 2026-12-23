@@ -136,22 +136,25 @@ void LwipTunnel::configure(const std::string& localIp, int prefixLen,
         netif_set_link_up(&tunNetif);
     }
 
-    /* Configure DNS servers (clear unused/invalid slots so prior-session servers never persist) */
-    auto applyDnsSlot = [](u8_t idx, const std::string& raw, const char* label) {
-        if (raw.empty()) {
-            dns_setserver(idx, nullptr);
-            return;
-        }
-        ip_addr_t dnsAddr = {0};
-        if (ipaddr_aton(raw.c_str(), &dnsAddr) == 1) {
-            dns_setserver(idx, &dnsAddr);
-        } else {
-            dns_setserver(idx, nullptr);
-            LOGW("configure: ignoring invalid/unsupported %s '%s'", label, raw.c_str());
+    /* Compact valid IPv4 DNS servers starting at slot 0 (lwIP rejects queries if slot 0 is IP_ADDR_ANY). */
+    auto applyCompactedIpv4Dns = [](const std::string& raw1, const std::string& raw2, const char* caller) {
+        u8_t slot = 0;
+        auto trySlot = [&](const std::string& raw, const char* label) {
+            if (raw.empty() || slot >= DNS_MAX_SERVERS) return;
+            ip_addr_t dnsAddr = {0};
+            if (ipaddr_aton(raw.c_str(), &dnsAddr) == 1 && IP_IS_V4_VAL(dnsAddr)) {
+                dns_setserver(slot++, &dnsAddr);
+            } else {
+                LOGW("%s: ignoring invalid/unsupported %s '%s'", caller, label, raw.c_str());
+            }
+        };
+        trySlot(raw1, "DNS1");
+        trySlot(raw2, "DNS2");
+        while (slot < DNS_MAX_SERVERS) {
+            dns_setserver(slot++, nullptr);
         }
     };
-    applyDnsSlot(0, dns1, "DNS1");
-    applyDnsSlot(1, dns2, "DNS2");
+    applyCompactedIpv4Dns(dns1, dns2, "configure");
 
     LOGI("lwIP configured: IP=%s/%d GW=%s MTU=%u DNS=%s,%s",
          localIp.c_str(), prefixLen, gateway.c_str(), effectiveMtu,
@@ -162,21 +165,21 @@ void LwipTunnel::setDnsServers(const std::string& dns1, const std::string& dns2)
     std::lock_guard<std::recursive_mutex> lock(lwipMutex);
     if (!initialized) return;
 
-    auto applyDnsSlot = [](u8_t idx, const std::string& raw) {
-        if (raw.empty()) {
-            dns_setserver(idx, nullptr);
-            return;
-        }
+    u8_t slot = 0;
+    auto trySlot = [&](const std::string& raw) {
+        if (raw.empty() || slot >= DNS_MAX_SERVERS) return;
         ip_addr_t dnsAddr = {0};
-        if (ipaddr_aton(raw.c_str(), &dnsAddr) == 1) {
-            dns_setserver(idx, &dnsAddr);
+        if (ipaddr_aton(raw.c_str(), &dnsAddr) == 1 && IP_IS_V4_VAL(dnsAddr)) {
+            dns_setserver(slot++, &dnsAddr);
         } else {
-            dns_setserver(idx, nullptr);
             LOGW("setDnsServers: invalid IP address '%s'", raw.c_str());
         }
     };
-    applyDnsSlot(0, dns1);
-    applyDnsSlot(1, dns2);
+    trySlot(dns1);
+    trySlot(dns2);
+    while (slot < DNS_MAX_SERVERS) {
+        dns_setserver(slot++, nullptr);
+    }
 
     LOGI("lwIP DNS servers updated dynamically: DNS1=%s, DNS2=%s",
          dns1.c_str(), dns2.c_str());
@@ -199,7 +202,11 @@ void LwipTunnel::processIncomingPackets() {
 
     for (int i = 0; i < 64; i++) {  /* Process up to 64 packets per call */
         ssize_t len = read(tunFd, buffer, bufSize);
-        if (len <= 0 || len > 65535) {
+        if (len > 65535) {
+            LOGW("Dropping oversized incoming packet (len=%zd)", len);
+            continue;
+        }
+        if (len <= 0) {
             if (len < 0 && errno == EINTR) continue;
             if (len < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                 LOGE("Error reading from tun fd: %s", strerror(errno));
@@ -314,52 +321,70 @@ int LwipTunnel::connectTcp(int connId, const std::string& host, int port) {
 }
 
 int LwipTunnel::sendTcpData(int connId, const uint8_t* data, int length) {
+    if (length <= 0 || !data) return 0;
     std::lock_guard<std::recursive_mutex> lock(lwipMutex);
     auto conn = engine->getConnection(connId);
-    if (!conn || !conn->tcp_pcb || conn->closing.load()) return -1;
+    if (!conn || !conn->tcp_pcb || conn->closing.load() ||
+        conn->shutdownWritePending.load() || conn->writeShutdownDone.load()) {
+        return -1;
+    }
 
     struct tcp_pcb* pcb = static_cast<struct tcp_pcb*>(conn->tcp_pcb);
 
-    static constexpr size_t kMaxSendBufferBytes = 1048576;
+    static constexpr size_t kMaxSendBufferBytes = 1048576; // 1 MB backpressure queue
 
-    /* Preserve stream order: if data is already buffered, append rather than sending ahead */
+    /* Preserve stream order: if data is already buffered, append up to headroom or signal backpressure (0) */
     {
         std::lock_guard<std::mutex> slock(conn->sendMutex);
         if (!conn->sendBuffer.empty()) {
-            if (static_cast<size_t>(length) > kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes)) {
-                LOGE("Send buffer overflow (>1MB) for connId=%d", connId);
-                return -1;
+            size_t freeSpace = kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes);
+            if (freeSpace == 0) {
+                conn->waitingForSendSpace.store(true);
+                return 0; // Backpressure: caller waits for onTunnelSendReady
             }
-            conn->sendBuffer.insert(conn->sendBuffer.end(), data, data + length);
-            return length;
+            size_t toQueue = std::min(static_cast<size_t>(length), freeSpace);
+            conn->sendBuffer.insert(conn->sendBuffer.end(), data, data + toQueue);
+            if (toQueue < static_cast<size_t>(length) || freeSpace - toQueue == 0) {
+                conn->waitingForSendSpace.store(true);
+            }
+            return static_cast<int>(toQueue);
         }
     }
 
-    /* Check available send buffer */
+    /* Check available lwIP send buffer */
     u16_t available = tcp_sndbuf(pcb);
     int toSend = (length < available) ? length : available;
 
     if (toSend <= 0) {
-        /* Buffer full, queue for later */
         std::lock_guard<std::mutex> slock(conn->sendMutex);
-        if (static_cast<size_t>(length) > kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes)) {
-            LOGE("Send buffer overflow (>1MB) for connId=%d", connId);
-            return -1;
+        size_t freeSpace = kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes);
+        if (freeSpace == 0) {
+            conn->waitingForSendSpace.store(true);
+            return 0;
         }
-        conn->sendBuffer.insert(conn->sendBuffer.end(), data, data + length);
-        return length; /* Report as sent (buffered) */
+        size_t toQueue = std::min(static_cast<size_t>(length), freeSpace);
+        conn->sendBuffer.insert(conn->sendBuffer.end(), data, data + toQueue);
+        if (toQueue < static_cast<size_t>(length) || freeSpace - toQueue == 0) {
+            conn->waitingForSendSpace.store(true);
+        }
+        return static_cast<int>(toQueue);
     }
 
     err_t err = tcp_write(pcb, data, (u16_t)toSend, TCP_WRITE_FLAG_COPY);
     if (err == ERR_MEM) {
-        // Transient segment/queue pool exhaustion; buffer payload for retry in tcpSentCb
+        // Transient segment/queue pool exhaustion; buffer up to headroom or signal backpressure (0)
         std::lock_guard<std::mutex> slock(conn->sendMutex);
-        if (static_cast<size_t>(length) > kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes)) {
-            LOGE("Send buffer overflow (>1MB) on ERR_MEM for connId=%d", connId);
-            return -1;
+        size_t freeSpace = kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes);
+        if (freeSpace == 0) {
+            conn->waitingForSendSpace.store(true);
+            return 0;
         }
-        conn->sendBuffer.insert(conn->sendBuffer.end(), data, data + length);
-        return length;
+        size_t toQueue = std::min(static_cast<size_t>(length), freeSpace);
+        conn->sendBuffer.insert(conn->sendBuffer.end(), data, data + toQueue);
+        if (toQueue < static_cast<size_t>(length) || freeSpace - toQueue == 0) {
+            conn->waitingForSendSpace.store(true);
+        }
+        return static_cast<int>(toQueue);
     }
     if (err != ERR_OK) {
         LOGE("tcp_write failed: %d (connId=%d)", err, connId);
@@ -368,18 +393,55 @@ int LwipTunnel::sendTcpData(int connId, const uint8_t* data, int length) {
 
     tcp_output(pcb);
 
-    /* Buffer remaining if any */
+    /* Buffer as much of the remainder as fits and report exact accepted count */
+    int accepted = toSend;
     if (toSend < length) {
         std::lock_guard<std::mutex> slock(conn->sendMutex);
+        size_t freeSpace = kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes);
         size_t rem = static_cast<size_t>(length - toSend);
-        if (rem > kMaxSendBufferBytes - std::min(conn->sendBuffer.size(), kMaxSendBufferBytes)) {
-            LOGE("Send buffer overflow (>1MB) for connId=%d; returning partial sent=%d", connId, toSend);
-            return toSend;
+        size_t toQueue = std::min(rem, freeSpace);
+        if (toQueue > 0) {
+            conn->sendBuffer.insert(conn->sendBuffer.end(), data + toSend, data + toSend + toQueue);
+            accepted += static_cast<int>(toQueue);
         }
-        conn->sendBuffer.insert(conn->sendBuffer.end(), data + toSend, data + length);
+        if (toQueue < rem || freeSpace - toQueue == 0) {
+            conn->waitingForSendSpace.store(true);
+        }
     }
 
-    return length;
+    return accepted;
+}
+
+void LwipTunnel::shutdownWriteTcp(int connId) {
+    std::lock_guard<std::recursive_mutex> lock(lwipMutex);
+    auto conn = engine->getConnection(connId);
+    if (!conn || !conn->tcp_pcb || conn->closing.load() || conn->writeShutdownDone.load()) return;
+
+    struct tcp_pcb* pcb = static_cast<struct tcp_pcb*>(conn->tcp_pcb);
+    bool bufferEmpty = false;
+    {
+        std::lock_guard<std::mutex> slock(conn->sendMutex);
+        if (conn->sendBuffer.empty()) {
+            bufferEmpty = true;
+            conn->shutdownWritePending.store(false);
+            conn->writeShutdownDone.store(true);
+        } else {
+            conn->shutdownWritePending.store(true);
+        }
+    }
+    if (bufferEmpty) {
+        err_t err = tcp_shutdown(pcb, 0, 1);
+        if (err == ERR_OK) {
+            tcp_output(pcb);
+        } else if (err == ERR_MEM) {
+            // Retry half-close on the next tcpSentCb once lwIP frees segment/queue space
+            std::lock_guard<std::mutex> slock(conn->sendMutex);
+            conn->shutdownWritePending.store(true);
+            conn->writeShutdownDone.store(false);
+        } else {
+            LOGW("tcp_shutdown failed: %d (connId=%d)", err, connId);
+        }
+    }
 }
 
 void LwipTunnel::acknowledgeTcpData(int connId, int length) {
@@ -784,7 +846,10 @@ err_t LwipTunnel::tcpSentCb(void* arg, struct tcp_pcb* tpcb, u16_t len) {
     if (!self || !self->engine) return ERR_OK;
     int connId = ctx->connId;
 
-    /* Try to flush buffered data */
+    bool notifyReady = false;
+    bool finishShutdownWrite = false;
+    static constexpr size_t kMaxSendBufferBytes = 1048576;
+
     auto conn = self->engine->getConnection(connId);
     if (conn) {
         std::lock_guard<std::mutex> lock(conn->sendMutex);
@@ -802,6 +867,34 @@ err_t LwipTunnel::tcpSentCb(void* arg, struct tcp_pcb* tpcb, u16_t len) {
                 }
             }
         }
+        if (conn->waitingForSendSpace.load() && conn->sendBuffer.size() <= (kMaxSendBufferBytes * 3) / 4) {
+            conn->waitingForSendSpace.store(false);
+            notifyReady = true;
+        }
+        if (conn->shutdownWritePending.load() && conn->sendBuffer.empty() && !conn->writeShutdownDone.load()) {
+            conn->shutdownWritePending.store(false);
+            conn->writeShutdownDone.store(true);
+            finishShutdownWrite = true;
+        }
+    }
+
+    if (finishShutdownWrite && conn && conn->tcp_pcb == tpcb && !conn->closing.load()) {
+        err_t err = tcp_shutdown(tpcb, 0, 1);
+        if (err == ERR_OK) {
+            tcp_output(tpcb);
+        } else if (err == ERR_MEM) {
+            std::lock_guard<std::mutex> lock(conn->sendMutex);
+            conn->shutdownWritePending.store(true);
+            conn->writeShutdownDone.store(false);
+        } else {
+            LOGW("Deferred tcp_shutdown failed: %d (connId=%d)", err, connId);
+        }
+    }
+    if (notifyReady) {
+        self->engine->onLwipSendReady(connId);
+    }
+    if (conn && conn->tcpAborted.load()) {
+        return ERR_ABRT;
     }
 
     return ERR_OK;

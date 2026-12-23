@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -40,16 +41,24 @@ internal fun ProxySettingsSection(
     upstreamProxyPasswordDecryptError: Boolean = false,
     upstreamProxyAllowCleartext: Boolean,
     onSocks5PortChange: (String) -> Unit,
+    onSocks5PortFocusChanged: (Boolean) -> Unit = {},
     onHttpPortChange: (String) -> Unit,
+    onHttpPortFocusChanged: (Boolean) -> Unit = {},
     onResetPorts: () -> Unit,
     onProxyAuthEnabledChange: (Boolean) -> Unit,
     onProxyUsernameChange: (String) -> Unit,
+    onProxyUserFocusChanged: (Boolean) -> Unit = {},
     onProxyPasswordChange: (String) -> Unit,
+    onProxyPassFocusChanged: (Boolean) -> Unit = {},
     onUpstreamEnabledChange: (Boolean) -> Unit,
     onUpstreamHostChange: (String) -> Unit,
+    onUpstreamHostFocusChanged: (Boolean) -> Unit = {},
     onUpstreamPortChange: (String) -> Unit,
+    onUpstreamPortFocusChanged: (Boolean) -> Unit = {},
     onUpstreamUserChange: (String) -> Unit,
+    onUpstreamUserFocusChanged: (Boolean) -> Unit = {},
     onUpstreamPassChange: (String) -> Unit,
+    onUpstreamPassFocusChanged: (Boolean) -> Unit = {},
     onUpstreamCleartextChange: (Boolean) -> Unit
 ) {
     SettingsSectionCard(
@@ -71,7 +80,9 @@ internal fun ProxySettingsSection(
                 isError = isPortCollision,
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .onFocusChanged { onSocks5PortFocusChanged(it.isFocused) },
                 shape = RoundedCornerShape(10.dp)
             )
 
@@ -83,7 +94,9 @@ internal fun ProxySettingsSection(
                 isError = isPortCollision,
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .onFocusChanged { onHttpPortFocusChanged(it.isFocused) },
                 shape = RoundedCornerShape(10.dp)
             )
         }
@@ -141,7 +154,9 @@ internal fun ProxySettingsSection(
                     onValueChange = onProxyUsernameChange,
                     label = { Text("Proxy Username") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { onProxyUserFocusChanged(it.isFocused) },
                     shape = RoundedCornerShape(10.dp)
                 )
 
@@ -151,7 +166,10 @@ internal fun ProxySettingsSection(
                     label = { Text("Proxy Password") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { onProxyPassFocusChanged(it.isFocused) },
                     shape = RoundedCornerShape(10.dp)
                 )
 
@@ -237,7 +255,9 @@ internal fun ProxySettingsSection(
                         label = { Text("Proxy Host / IP") },
                         placeholder = { Text("192.168.1.100") },
                         singleLine = true,
-                        modifier = Modifier.weight(2f),
+                        modifier = Modifier
+                            .weight(2f)
+                            .onFocusChanged { onUpstreamHostFocusChanged(it.isFocused) },
                         shape = RoundedCornerShape(10.dp)
                     )
 
@@ -248,7 +268,9 @@ internal fun ProxySettingsSection(
                         placeholder = { Text("8080") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .onFocusChanged { onUpstreamPortFocusChanged(it.isFocused) },
                         shape = RoundedCornerShape(10.dp)
                     )
                 }
@@ -258,7 +280,9 @@ internal fun ProxySettingsSection(
                     onValueChange = onUpstreamUserChange,
                     label = { Text("Username (Optional)") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { onUpstreamUserFocusChanged(it.isFocused) },
                     shape = RoundedCornerShape(10.dp)
                 )
 
@@ -268,7 +292,10 @@ internal fun ProxySettingsSection(
                     label = { Text("Password (Optional)") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { onUpstreamPassFocusChanged(it.isFocused) },
                     shape = RoundedCornerShape(10.dp)
                 )
 

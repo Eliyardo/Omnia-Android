@@ -100,8 +100,8 @@ Omnia-Android provides two independent networking modes:
 ### 4.3. Malicious Profile Import & Command Injection
 - **Threat**: Untrusted `.ovpn` files containing malicious script directives (`up`, `down`, `script-security`) or CRLF line injection to execute commands or overwrite configurations.
 - **Mitigation**:
-  - `OvpnParser.kt` strips all executable script directives (`up`, `down`, `plugin`, `script-security`, `tls-verify`), enforces matching closing tags, and rejects unclosed inline blocks.
-  - Strict host regex, `VALID_PROTOCOLS` allowlist, CRLF stripping, and explicit rejection of inline `<auth-user-pass>` tags in credentials prevent directive injection during profile editing.
+  - `OvpnParser.kt` strips all executable script directives (`up`, `down`, `plugin`, `script-security`, `tls-verify`), enforces matching closing tags, rejects unclosed inline blocks, empty `<ca>`/`<pkcs12>` blocks, invalid ports/protocols, and hashes all certificates in multi-cert CA bundles.
+  - Strict host regex, `VALID_PROTOCOLS` allowlist, port range validation, structural inline-block preservation, and explicit rejection of CRLF, whitespace in host, and inline `<auth-user-pass>` tags in credentials prevent directive injection during profile editing without silently mutating user input.
   - Profile configurations are capped at 1 MB to prevent memory exhaustion attacks.
 
 ### 4.4. Profile Tampering & Ciphertext Swapping
@@ -129,7 +129,7 @@ Omnia-Android provides two independent networking modes:
 ### 4.7. Native Memory Corruption
 - **Threat**: Buffer overflows, integer overflows, or format string bugs in native C++ code.
 - **Mitigation**:
-  - Built with modern compiler security flags: `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, `-fno-strict-overflow`.
+  - Built with modern compiler security flags: `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2` (non-Debug builds), `-fno-strict-overflow`.
   - Zero legacy unsafe C string functions (`strcpy`, `sprintf`, `gets`).
   - All 6 prebuilt static OpenSSL archives (`libcrypto.a`, `libssl.a` across 3 ABIs) are cryptographically pinned via SHA-256 digests and verified in CI.
 
@@ -138,7 +138,7 @@ Omnia-Android provides two independent networking modes:
 ## 5. Residual Risks & User Considerations
 
 1. **LAN Proxy Sharing**:
-   - When "Allow LAN access" is enabled, the proxy servers bind to `0.0.0.0`. HTTP proxy authentication uses standard HTTP Basic (Base64), which is unencrypted on the local Layer 2 network unless encapsulated in TLS. Users are warned when enabling LAN access.
+   - When "Allow LAN access" is enabled, the proxy servers fail closed and only bind to `0.0.0.0` when proxy authentication is enabled with valid, decryptable credentials (otherwise they stay bound to `127.0.0.1`). Both HTTP Basic (Base64) and SOCKS5 RFC 1929 username/password authentication are transmitted unencrypted on the local Layer 2 network unless encapsulated in TLS. Users are warned when LAN sharing is active.
 2. **Insecure Security Tier**:
    - The user-selectable "Insecure" security level intentionally allows legacy cryptographic algorithms for compatibility with legacy servers. The default level is "Preferred" (AEAD-only, strict certificates).
 3. **Rooted Devices**:
@@ -146,4 +146,4 @@ Omnia-Android provides two independent networking modes:
 4. **Network Security Config Scope**:
    - `network_security_config.xml` (`cleartextTrafficPermitted="false"`) applies to Android/Java HTTP APIs. OpenVPN 3 Core uses native C++ POSIX sockets via Asio/OpenSSL, so the user-controlled `upstreamProxyAllowCleartext` option operates inside native code when explicitly enabled.
 5. **Vendored Native Stack Currency**:
-   - OpenSSL is pinned at `3.5.10 LTS` (supported through `2030-04-08`, built from SHA-256-verified official source; legacy provider for `BF-CBC`/`DES`/`MD4` is not bundled), and lwIP is pinned at `2.2.0` (IPv4-only in Proxy Mode).
+   - OpenSSL is pinned at `3.5.10 LTS` (supported through `2030-04-08`, built from SHA-256-verified official source; legacy provider for `BF-CBC`/`DES`/`MD4` is not bundled), and lwIP is pinned at `2.2.0` (IPv4-only in Proxy Mode). Note: vendored lwIP's `dns_table` and `dns_requests` are process-static and `dns_init()` does not clear them across reconnects in the same process, so cached split-horizon DNS entries from a prior Proxy Mode session may persist until their TTL expires or the process restarts.

@@ -10,6 +10,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.eliyardo.omnia.settings.AppSettings
@@ -34,6 +35,7 @@ internal fun ProtocolSettingsSection(
     onEnforceTls13Change: (Boolean) -> Unit,
     onAutoReconnectChange: (Boolean) -> Unit,
     onReconnectDelayChange: (String) -> Unit,
+    onReconnectDelayFocusChanged: (Boolean) -> Unit = {},
     onBlockTrafficOnDropChange: (Boolean) -> Unit,
     onSeamlessTunnelChange: (Boolean) -> Unit,
     onBatterySaverChange: (Boolean) -> Unit,
@@ -89,7 +91,7 @@ internal fun ProtocolSettingsSection(
                 Triple(
                     AppSettings.SECURITY_LEVEL_LEGACY,
                     "Legacy",
-                    "Allows AES-CBC, BF-CBC, and older cert profiles for compatibility with legacy OpenVPN servers."
+                    "Allows AES-CBC, 3DES, TLS 1.2+, and legacy SHA-1/1024-bit RSA certs. BF-CBC, DES, and MD4 are not bundled."
                 ),
                 Triple(
                     AppSettings.SECURITY_LEVEL_INSECURE,
@@ -151,7 +153,9 @@ internal fun ProtocolSettingsSection(
                 label = { Text("Reconnect Delay (seconds)") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { onReconnectDelayFocusChanged(it.isFocused) },
                 shape = RoundedCornerShape(10.dp)
             )
         }
@@ -160,7 +164,7 @@ internal fun ProtocolSettingsSection(
 
         SettingsSwitchRow(
             title = "Block Traffic on Drop (Kill Switch)",
-            subtitle = "Keeps virtual network active when VPN disconnects unexpectedly to prevent unencrypted traffic leaks",
+            subtitle = "TUN Mode only. Keeps the virtual interface active when the VPN drops unexpectedly to block leaks while the service runs (pair with Android Always-on VPN for reboot persistence).",
             checked = blockTrafficOnDrop,
             onCheckedChange = onBlockTrafficOnDropChange
         )
@@ -169,7 +173,7 @@ internal fun ProtocolSettingsSection(
 
         SettingsSwitchRow(
             title = "Seamless Tunnel (Persist TUN)",
-            subtitle = "Keep TUN interface active across pauses and reconnects to prevent leak windows during handoffs",
+            subtitle = "TUN Mode only. Keeps the TUN interface active across pauses and reconnects to prevent leak windows during handoffs.",
             checked = seamlessTunnel,
             onCheckedChange = onSeamlessTunnelChange
         )

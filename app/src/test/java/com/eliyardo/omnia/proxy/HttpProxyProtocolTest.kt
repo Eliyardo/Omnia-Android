@@ -20,6 +20,10 @@ class HttpProxyProtocolTest {
         assertNull(server.parseConnectTarget("example.com:0"))
         assertNull(server.parseConnectTarget("example.com:70000"))
         assertNull(server.parseConnectTarget("[::1]"))
+        assertNull(server.parseConnectTarget("example.com/path:443"))
+        assertNull(server.parseConnectTarget("user@example.com:443"))
+        assertNull(server.parseConnectTarget("example.com\\evil:443"))
+        assertNull(server.parseConnectTarget("bad host:443"))
     }
 
     @Test
@@ -99,5 +103,29 @@ class HttpProxyProtocolTest {
             "Connection: close\r\n" +
             "\r\n"
         assertEquals(expected, rewritten)
+    }
+
+    @Test
+    fun testPlainHttpHeaderRewritingStripsDynamicConnectionTokensAndRejectsControlChars() {
+        val raw = "GET http://example.com/test HTTP/1.1\r\n" +
+            "Host: example.com\r\n" +
+            "Connection: keep-alive, X-Custom-Hop\r\n" +
+            "X-Custom-Hop: secret\r\n" +
+            "Accept: */*\r\n" +
+            "\r\n"
+        val server = HttpProxyServer(tunnelEngine = engine)
+        val rewritten = server.buildRewrittenPlainHttpRequest("GET", "/test", raw.split("\r\n"))
+        assertNotNull(rewritten)
+        assertFalse(rewritten!!.contains("X-Custom-Hop"))
+        assertTrue(rewritten.contains("Accept: */*\r\n"))
+        assertTrue(rewritten.endsWith("Connection: close\r\n\r\n"))
+
+        val badVersion = listOf("GET http://example.com/test HTTP/2.0", "Host: example.com", "")
+        val rewrittenBadVersion = server.buildRewrittenPlainHttpRequest("GET", "/test", badVersion)
+        assertTrue(rewrittenBadVersion.startsWith("GET /test HTTP/1.1\r\n"))
+
+        val bareLf = listOf("GET http://example.com/test HTTP/1.1", "Host: example.com\nInjected: 1", "")
+        val rewrittenBareLf = server.buildRewrittenPlainHttpRequest("GET", "/test", bareLf)
+        assertFalse(rewrittenBareLf.contains("Injected: 1"))
     }
 }

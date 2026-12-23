@@ -9,11 +9,15 @@
 #include <sys/time.h>
 #include <errno.h>
 
-#define LWIP_NOASSERT 1
-
-/* Define byte order - Android is little-endian on ARM/x86 */
+/* Define byte order via compiler builtins without pulling in sys/endian.h htons/htonl macros */
+#ifndef LITTLE_ENDIAN
+#define LITTLE_ENDIAN __ORDER_LITTLE_ENDIAN__
+#endif
+#ifndef BIG_ENDIAN
+#define BIG_ENDIAN __ORDER_BIG_ENDIAN__
+#endif
 #ifndef BYTE_ORDER
-#define BYTE_ORDER LITTLE_ENDIAN
+#define BYTE_ORDER __BYTE_ORDER__
 #endif
 
 /* Use the standard types */

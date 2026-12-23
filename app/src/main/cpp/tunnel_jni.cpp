@@ -100,6 +100,15 @@ Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeResume(
 }
 
 JNIEXPORT void JNICALL
+Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeReconnect(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    auto* engine = reinterpret_cast<TunnelEngine*>(handle);
+    if (engine) {
+        engine->reconnectCore();
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeDisconnect(
         JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
     auto* engine = reinterpret_cast<TunnelEngine*>(handle);
@@ -153,6 +162,15 @@ Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeAcknowledgeData(
     auto* engine = reinterpret_cast<TunnelEngine*>(handle);
     if (engine) {
         engine->acknowledgeData(conn_id, length);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeShutdownWrite(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jint conn_id) {
+    auto* engine = reinterpret_cast<TunnelEngine*>(handle);
+    if (engine) {
+        engine->shutdownWrite(conn_id);
     }
 }
 

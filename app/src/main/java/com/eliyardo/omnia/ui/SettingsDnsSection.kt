@@ -21,6 +21,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -31,43 +32,55 @@ import com.eliyardo.omnia.settings.AppSettings
 @Composable
 fun SettingsDnsSection(
     dnsProvider: String,
-    customDnsPrimary: String,
-    customDnsSecondary: String,
-    customDnsBootstrap: String,
+    customDnsPrimary: String?,
+    customDnsSecondary: String?,
+    customDnsBootstrap: String?,
     onProviderChange: (String) -> Unit,
     onProtocolChange: (String) -> Unit,
     onEndpointsChange: (String, String) -> Unit,
     onBootstrapChange: (String, String) -> Unit
 ) {
-    var primaryText by remember { mutableStateOf(customDnsPrimary) }
-    var lastSavedPrimary by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(customDnsPrimary) {
-        if (lastSavedPrimary == null || customDnsPrimary != lastSavedPrimary) {
-            primaryText = customDnsPrimary
+    var primaryText by remember { mutableStateOf("") }
+    var primaryLoaded by remember { mutableStateOf(false) }
+    var primaryFocused by remember { mutableStateOf(false) }
+    var pendingPrimary by remember { mutableStateOf<String?>(null) }
+    var lastValidPrimary by remember { mutableStateOf("") }
+    LaunchedEffect(customDnsPrimary, primaryFocused) {
+        val loaded = customDnsPrimary ?: return@LaunchedEffect
+        if (pendingPrimary == loaded) pendingPrimary = null
+        if (!primaryLoaded || (!primaryFocused && pendingPrimary == null)) {
+            primaryText = loaded
+            lastValidPrimary = loaded
+            primaryLoaded = true
         }
     }
 
-    var secondaryText by remember { mutableStateOf(customDnsSecondary) }
-    var lastSavedSecondary by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(customDnsSecondary) {
-        if (lastSavedSecondary == null || customDnsSecondary != lastSavedSecondary) {
-            secondaryText = customDnsSecondary
+    var secondaryText by remember { mutableStateOf("") }
+    var secondaryLoaded by remember { mutableStateOf(false) }
+    var secondaryFocused by remember { mutableStateOf(false) }
+    var pendingSecondary by remember { mutableStateOf<String?>(null) }
+    var lastValidSecondary by remember { mutableStateOf("") }
+    LaunchedEffect(customDnsSecondary, secondaryFocused) {
+        val loaded = customDnsSecondary ?: return@LaunchedEffect
+        if (pendingSecondary == loaded) pendingSecondary = null
+        if (!secondaryLoaded || (!secondaryFocused && pendingSecondary == null)) {
+            secondaryText = loaded
+            lastValidSecondary = loaded
+            secondaryLoaded = true
         }
     }
 
-    var bootstrapText by remember { mutableStateOf(customDnsBootstrap) }
-    var lastSavedBootstrap by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(customDnsBootstrap) {
-        if (lastSavedBootstrap == null || customDnsBootstrap != lastSavedBootstrap) {
-            bootstrapText = customDnsBootstrap
+    var bootstrapText by remember { mutableStateOf("") }
+    var bootstrapLoaded by remember { mutableStateOf(false) }
+    var bootstrapFocused by remember { mutableStateOf(false) }
+    var pendingBootstrap by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(customDnsBootstrap, bootstrapFocused) {
+        val loaded = customDnsBootstrap ?: return@LaunchedEffect
+        if (pendingBootstrap == loaded) pendingBootstrap = null
+        if (!bootstrapLoaded || (!bootstrapFocused && pendingBootstrap == null)) {
+            bootstrapText = loaded
+            bootstrapLoaded = true
         }
-    }
-
-    var lastValidPrimary by remember { mutableStateOf(customDnsPrimary) }
-    var lastValidSecondary by remember { mutableStateOf(customDnsSecondary) }
-    LaunchedEffect(customDnsPrimary, customDnsSecondary) {
-        if (lastSavedPrimary == null) lastValidPrimary = customDnsPrimary
-        if (lastSavedSecondary == null) lastValidSecondary = customDnsSecondary
     }
 
     val parsedPrimary = remember(primaryText) { DnsEndpoint.parseAuto(primaryText) }
@@ -128,7 +141,7 @@ fun SettingsDnsSection(
                         val parsed = DnsEndpoint.parseAuto(v)
                         if (v.isBlank() || parsed != null) {
                             lastValidPrimary = v.trim()
-                            lastSavedPrimary = lastValidPrimary
+                            pendingPrimary = lastValidPrimary
                             parsed?.let { onProtocolChange(it.protocol.id) }
                             onEndpointsChange(lastValidPrimary, lastValidSecondary)
                         }
@@ -138,7 +151,9 @@ fun SettingsDnsSection(
                     isError = primaryError,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { primaryFocused = it.isFocused },
                     shape = RoundedCornerShape(10.dp)
                 )
 
@@ -148,7 +163,7 @@ fun SettingsDnsSection(
                         secondaryText = v
                         if (v.isBlank() || DnsEndpoint.parseAuto(v) != null) {
                             lastValidSecondary = v.trim()
-                            lastSavedSecondary = lastValidSecondary
+                            pendingSecondary = lastValidSecondary
                             onEndpointsChange(lastValidPrimary, lastValidSecondary)
                         }
                     },
@@ -157,14 +172,16 @@ fun SettingsDnsSection(
                     isError = secondaryError,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { secondaryFocused = it.isFocused },
                     shape = RoundedCornerShape(10.dp)
                 )
             }
 
             if (primaryError || secondaryError) {
                 Text(
-                    text = "Syntax: ip[:port] (UDP), tcp://ip[:port] (TCP), domain[:port] or dot://host[:port] (DoT), https://host[:port][/path] (DoH).",
+                    text = "Syntax: ip[:port] or udp://ip[:port] (UDP), tcp://ip[:port] (TCP), domain[:port], dot://host[:port], or tls://host[:port] (DoT), https://host[:port][/path] (DoH).",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(start = 4.dp, top = 2.dp)
@@ -207,7 +224,7 @@ fun SettingsDnsSection(
                                 bootstrapText = v
                                 val parsed = DnsEndpoint.parseBootstrapAuto(v)
                                 if (v.isBlank() || parsed != null) {
-                                    lastSavedBootstrap = v.trim()
+                                    pendingBootstrap = v.trim()
                                     onBootstrapChange(
                                         parsed?.protocol?.id ?: DnsProtocol.UDP.id,
                                         v.trim()
@@ -219,7 +236,9 @@ fun SettingsDnsSection(
                             isError = bootstrapError,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { bootstrapFocused = it.isFocused },
                             shape = RoundedCornerShape(10.dp)
                         )
                         if (bootstrapError) {

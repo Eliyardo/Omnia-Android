@@ -6,7 +6,6 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import java.security.KeyStore
-import java.security.SecureRandom
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -85,14 +84,14 @@ object KeystoreHelper {
     }
 
     /**
-     * Encrypts a string using AES-256-GCM via Android KeyStore.
+     * Encrypts a string using AES-256-GCM via Android KeyStore with optional AAD binding.
      * Returns Base64-encoded [IV (12 bytes) + Ciphertext + Tag (16 bytes)].
      */
-    fun encrypt(plainText: String, alias: String = KEY_ALIAS_SETTINGS): String {
+    fun encrypt(plainText: String, alias: String = KEY_ALIAS_SETTINGS, aad: ByteArray? = null): String {
         if (plainText.isEmpty()) return ""
         return try {
             val plainBytes = plainText.toByteArray(Charsets.UTF_8)
-            val combined = encryptBytes(plainBytes, null, alias)
+            val combined = encryptBytes(plainBytes, aad, alias)
             encodeBase64(combined)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to encrypt text via Keystore (alias=$alias)", e)
@@ -101,22 +100,45 @@ object KeystoreHelper {
     }
 
     /**
-     * Decrypts a Base64-encoded ciphertext with detailed result classification.
+     * Decrypts a Base64-encoded ciphertext with optional AAD verification and detailed classification.
      */
-    fun decryptWithResult(encryptedText: String, alias: String = KEY_ALIAS_SETTINGS): DecryptionResult {
+    fun decryptWithResult(
+        encryptedText: String,
+        alias: String = KEY_ALIAS_SETTINGS,
+        aad: ByteArray? = null
+    ): DecryptionResult {
         if (encryptedText.isEmpty()) return DecryptionResult.Empty()
         val combined = try {
             decodeBase64(encryptedText)
         } catch (e: Throwable) {
             return DecryptionResult.Failure("Invalid Base64 format", e)
         }
-        return when (val bytesRes = decryptBytesWithResult(combined, null, alias)) {
+        return when (val bytesRes = decryptBytesWithResult(combined, aad, alias)) {
             is DecryptionBytesResult.Success -> DecryptionResult.Success(String(bytesRes.decryptedBytes, Charsets.UTF_8))
             is DecryptionBytesResult.Empty -> DecryptionResult.Empty(bytesRes.reason)
             is DecryptionBytesResult.TagMismatch -> DecryptionResult.TagMismatch(bytesRes.message, bytesRes.cause)
             is DecryptionBytesResult.KeyInvalidated -> DecryptionResult.KeyInvalidated(bytesRes.message, bytesRes.cause)
             is DecryptionBytesResult.Failure -> DecryptionResult.Failure(bytesRes.message, bytesRes.cause)
         }
+    }
+
+    /**
+     * Decrypts a Base64-encoded ciphertext bound to [aad], transparently falling back once to
+     * legacy `aad = null` ciphertexts so upgrades never lose stored credentials/settings.
+     */
+    fun decryptWithResultAndLegacyFallback(
+        encryptedText: String,
+        aad: ByteArray,
+        alias: String = KEY_ALIAS_SETTINGS
+    ): Pair<DecryptionResult, Boolean> {
+        val primary = decryptWithResult(encryptedText, alias = alias, aad = aad)
+        if (primary is DecryptionResult.TagMismatch) {
+            val legacy = decryptWithResult(encryptedText, alias = alias, aad = null)
+            if (legacy is DecryptionResult.Success) {
+                return legacy to true
+            }
+        }
+        return primary to false
     }
 
     /**
@@ -152,6 +174,9 @@ object KeystoreHelper {
         val secretKey = getOrCreateKey(alias)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey)
         val iv = cipher.iv ?: throw IllegalStateException("Android Keystore did not return a GCM IV")
+        if (iv.size != GCM_IV_LENGTH) {
+            throw IllegalStateException("Unexpected GCM IV length: ${iv.size} (expected $GCM_IV_LENGTH)")
+        }
         aad?.let { cipher.updateAAD(it) }
         val cipherText = cipher.doFinal(plainBytes)
         val result = ByteArray(iv.size + cipherText.size)

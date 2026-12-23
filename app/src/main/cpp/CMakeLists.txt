@@ -5,8 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fno-strict-overflow")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions -frtti -Wall -Wno-unused-parameter -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fno-strict-overflow")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fstack-protector-strong -fno-strict-overflow")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions -frtti -Wall -Wno-unused-parameter -fstack-protector-strong -fno-strict-overflow")
 
 # ============================================================
 # OpenVPN 3 & Third-Party Definitions
@@ -120,6 +120,7 @@ target_link_libraries(omnia
 
 # Align ELF LOAD segments to 16 KB for Android 15+ 16 KB page-size devices
 target_link_options(omnia PRIVATE "-Wl,-z,max-page-size=16384")
+target_compile_options(omnia PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>")
 
 # Suppress third-party warnings
 set_source_files_properties(${LWIP_SOURCES} ${LZ4_SOURCES} ${FMT_SOURCES} ${OPENVPN3_SOURCES} PROPERTIES COMPILE_FLAGS "-w")

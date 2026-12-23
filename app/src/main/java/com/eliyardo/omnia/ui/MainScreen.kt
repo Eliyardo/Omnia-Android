@@ -1,8 +1,11 @@
 package com.eliyardo.omnia.ui
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -83,6 +86,14 @@ fun MainScreen(viewModel: MainViewModel) {
     val stagedImport by viewModel.stagedImport.collectAsState()
     val authChallenge by viewModel.authChallenge.collectAsState()
     val captivePortalDetected by viewModel.captivePortalDetected.collectAsState()
+    val usingFallbackDns by viewModel.usingFallbackDns.collectAsState()
+    val proxyState by viewModel.proxyState.collectAsState()
+    val activeSessionIsTun by viewModel.activeSessionIsTun.collectAsState()
+    val displayIsProxyMode = if (tunnelState is TunnelState.Connected) {
+        !activeSessionIsTun
+    } else {
+        tunnelMode == AppSettings.TUNNEL_MODE_PROXY
+    }
     val importFromUrlLoading by viewModel.importFromUrlLoading.collectAsState()
     val importUrlError by viewModel.importUrlError.collectAsState()
     val confirmOnDisconnect by viewModel.settings.confirmOnDisconnect.collectAsState(initial = false)
@@ -232,7 +243,13 @@ fun MainScreen(viewModel: MainViewModel) {
             confirmButton = {
                 TextButton(onClick = {
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Crash Log", logText))
+                    val clip = ClipData.newPlainText("Crash Log", logText)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        clip.description.extras = PersistableBundle().apply {
+                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                        }
+                    }
+                    clipboard.setPrimaryClip(clip)
                     Toast.makeText(context, "Crash log copied to clipboard", Toast.LENGTH_SHORT).show()
                 }) {
                     Text("Copy")
@@ -288,7 +305,11 @@ fun MainScreen(viewModel: MainViewModel) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("Profile: ${staged.fileName}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                             Text("Endpoint: ${staged.remoteHost}:${staged.remotePort} (${staged.protocol.uppercase()})", style = MaterialTheme.typography.labelSmall)
-                            Text("CA Certificate: ${if (staged.hasCa) (staged.caFingerprint?.let { "SHA-256 $it" } ?: "Embedded") else "None"}", style = MaterialTheme.typography.labelSmall)
+                            Text("CA Certificate: ${when {
+                                staged.hasCa -> staged.caFingerprint?.let { "SHA-256 $it" } ?: "Embedded"
+                                staged.hasPkcs12 -> "PKCS#12 Bundle (Embedded)"
+                                else -> "None"
+                            }}", style = MaterialTheme.typography.labelSmall)
                             Text("Authentication: ${if (staged.hasAuth) "User/Password Required" else "Certificate-Only"}", style = MaterialTheme.typography.labelSmall)
                         }
                     }
@@ -414,7 +435,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = if (tunnelMode == AppSettings.TUNNEL_MODE_PROXY) "SOCKS5 & HTTP PROXY" else "SYSTEM-WIDE VPN",
+                                text = if (displayIsProxyMode) "SOCKS5 & HTTP PROXY" else "SYSTEM-WIDE VPN",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
@@ -486,6 +507,37 @@ fun MainScreen(viewModel: MainViewModel) {
                 onEdit = { activeProfile?.let { profileToEdit = it } }
             )
 
+            if (usingFallbackDns && tunnelState is TunnelState.Connected) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (activeSessionIsTun) {
+                                "Server pushed no DNS. Using fallback resolver (1.1.1.1) inside the tunnel."
+                            } else {
+                                "Server pushed no DNS. Using fallback resolvers (1.1.1.1 / 8.8.8.8) inside the tunnel."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                }
+            }
+
             if (captivePortalDetected) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Card(
@@ -519,7 +571,8 @@ fun MainScreen(viewModel: MainViewModel) {
             HeroPowerButton(
                 tunnelState = tunnelState,
                 hasProfile = activeProfile != null,
-                isProxyMode = tunnelMode == AppSettings.TUNNEL_MODE_PROXY,
+                isProxyMode = displayIsProxyMode,
+                proxyState = proxyState,
                 isDisconnectingExternal = isDisconnecting,
                 confirmOnDisconnect = confirmOnDisconnect,
                 onConnect = { viewModel.connect() },

@@ -163,4 +163,20 @@ class Socks5ProtocolTest {
         assertEquals(InetAddress.getByName("2001:db8::1").hostAddress, req.destAddress)
         assertEquals(8080, req.destPort)
     }
+
+    @Test
+    fun testUdpAssociateAllowsPortZeroWhileConnectRejectsPortZeroAndEof() {
+        val server = Socks5Server(tunnelEngine = engine)
+        val udpAssocZero = byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0x00, 0x00)
+        val req = server.readRequest(ByteArrayInputStream(udpAssocZero))
+        assertNotNull("RFC 1928 allows 0.0.0.0:0 for UDP ASSOCIATE", req)
+        assertEquals(0x03.toByte(), req!!.command)
+        assertEquals(0, req.destPort)
+
+        val connectZero = byteArrayOf(0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0x00, 0x00)
+        assertNull(server.readRequest(ByteArrayInputStream(connectZero)))
+
+        val truncated = byteArrayOf(0x05)
+        assertNull(server.readRequest(ByteArrayInputStream(truncated)))
+    }
 }

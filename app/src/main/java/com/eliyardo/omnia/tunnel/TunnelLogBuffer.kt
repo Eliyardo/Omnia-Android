@@ -46,12 +46,15 @@ object TunnelLogBuffer {
     internal fun formatTime(timestampMs: Long): String = TIME_FORMAT.get()!!.format(Date(timestampMs))
 
     private val CHALLENGE_REGEX = Regex("(?i)\\b(s?crv1):\\S+")
-    private val AUTH_HEADER_REGEX = Regex("(?i)\\b(authorization\\s*:\\s*(?:basic|bearer|digest|ntlm|negotiate))\\s+\\S+")
+    private val AUTH_HEADER_MULTI_REGEX = Regex("(?i)\\b((?:proxy-)?authorization\\s*:\\s*(?:digest|ntlm|negotiate))\\s+[^\\r\\n]+")
+    private val AUTH_HEADER_SINGLE_REGEX = Regex("(?i)\\b((?:proxy-)?authorization\\s*:\\s*(?:basic|bearer|token|apikey))\\s+\\S+")
     private val COOKIE_HEADER_REGEX = Regex("(?i)\\b(set-cookie|cookie)\\s*:\\s*[^\\r\\n]+")
     private val URL_USERINFO_REGEX = Regex("(://)[^\\s/]+@")
-    private val SPACE_CRED_REGEX = Regex("(?i)\\b(auth-token|username|password|passphrase|passwd)\\s+(?:\"[^\"]*\"|'[^']*'|[^\\s=:,;]+)")
+    private val SPACE_CRED_REGEX = Regex(
+        "(?i)\\b(auth-token|username|password|passphrase|passwd|proxy-password|private-key-password|challenge-response|secret|token|cookie|api_?key|otp|pin|pwd|session_?id|sid|bearer)\\s+(?:\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|[^\\s=:,;]+)"
+    )
     private val REDACT_REGEX = Regex(
-        "(?i)([a-z0-9_.-]*(?:password|passphrase|passwd|username|secret|token|cookie|api_?key|session_?id|sid|otp|pin|pwd))\\s*([=:])\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s,;]+)"
+        "(?i)([a-z0-9_.-]*(?:password|passphrase|passwd|proxy_?pass|private_?key|pkey|username|secret|token|cookie|api_?key|session_?id|sid|otp|pin|pwd|hmac|credential|challenge|response|\\bauth|\\bpass))\\s*([=:])\\s*(?:\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|[^\\s,;]+)"
     )
 
     private val lock = Any()
@@ -98,9 +101,18 @@ object TunnelLogBuffer {
 
     internal fun sanitize(raw: String): String {
         val singleLine = raw.replace('\r', ' ').replace('\n', ' ').trim()
-        val capped = if (singleLine.length > 512) singleLine.take(512) + "..." else singleLine
-        val noChallenge = CHALLENGE_REGEX.replace(capped) { "${it.groupValues[1]}:[REDACTED]" }
-        val noAuthHeader = AUTH_HEADER_REGEX.replace(noChallenge) { "${it.groupValues[1]} [REDACTED]" }
+        val preCap = if (singleLine.length > 4096) singleLine.take(4096) else singleLine
+        val redacted = applyRedactions(preCap)
+        return if (redacted.length > 512) redacted.take(512) + "..." else redacted
+    }
+
+    internal fun sanitizeMultiline(raw: String): String =
+        raw.lineSequence().joinToString("\n") { applyRedactions(it) }
+
+    private fun applyRedactions(line: String): String {
+        val noChallenge = CHALLENGE_REGEX.replace(line) { "${it.groupValues[1]}:[REDACTED]" }
+        val noAuthMulti = AUTH_HEADER_MULTI_REGEX.replace(noChallenge) { "${it.groupValues[1]} [REDACTED]" }
+        val noAuthHeader = AUTH_HEADER_SINGLE_REGEX.replace(noAuthMulti) { "${it.groupValues[1]} [REDACTED]" }
         val noUserInfo = URL_USERINFO_REGEX.replace(noAuthHeader) { "${it.groupValues[1]}[REDACTED]@" }
         val noKv = REDACT_REGEX.replace(noUserInfo) { match ->
             "${match.groupValues[1]}${match.groupValues[2]}[REDACTED]"

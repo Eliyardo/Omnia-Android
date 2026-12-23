@@ -40,9 +40,10 @@ import androidx.compose.ui.unit.sp
 import com.eliyardo.omnia.R
 import com.eliyardo.omnia.profile.OvpnProfile
 import com.eliyardo.omnia.settings.AppSettings
+import com.eliyardo.omnia.tunnel.ProxyState
 import com.eliyardo.omnia.tunnel.TunnelEngine
 import com.eliyardo.omnia.tunnel.TunnelState
-import com.eliyardo.omnia.ui.theme.StatusConnectedGreen
+import com.eliyardo.omnia.ui.theme.LocalStatusConnectedGreen
 import kotlinx.coroutines.delay
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -74,13 +75,16 @@ fun ProfileCard(
                         modifier = Modifier
                             .size(42.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                            .background(
+                                if (profile.isCorrupted) MaterialTheme.colorScheme.errorContainer
+                                else MaterialTheme.colorScheme.surfaceVariant
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            Icons.Default.Shield,
+                            if (profile.isCorrupted) Icons.Default.ErrorOutline else Icons.Default.Shield,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurface,
+                            tint = if (profile.isCorrupted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -98,27 +102,33 @@ fun ProfileCard(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "${profile.remoteHost}:${profile.remotePort}",
+                            text = if (profile.isCorrupted) {
+                                profile.decryptionError ?: "Corrupted profile — please delete and re-import"
+                            } else {
+                                "${profile.remoteHost}:${profile.remotePort}"
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (profile.isCorrupted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
 
-                    IconButton(
-                        onClick = onEdit,
-                        modifier = Modifier.size(38.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.Edit,
-                            contentDescription = "Edit Profile",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+                    if (!profile.isCorrupted) {
+                        IconButton(
+                            onClick = onEdit,
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Edit,
+                                contentDescription = "Edit Profile",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
 
-                    Spacer(modifier = Modifier.width(2.dp))
+                        Spacer(modifier = Modifier.width(2.dp))
+                    }
 
                     IconButton(
                         onClick = onManage,
@@ -221,11 +231,13 @@ fun HeroPowerButton(
     tunnelState: TunnelState,
     hasProfile: Boolean,
     isProxyMode: Boolean = true,
+    proxyState: ProxyState = ProxyState(),
     isDisconnectingExternal: Boolean = false,
     confirmOnDisconnect: Boolean = false,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit
 ) {
+    val connectedGreen = LocalStatusConnectedGreen.current
     val isConnected = tunnelState is TunnelState.Connected
     val isPaused = tunnelState is TunnelState.Paused
     val isConnecting = tunnelState is TunnelState.Connecting || tunnelState is TunnelState.Reconnecting
@@ -257,7 +269,7 @@ fun HeroPowerButton(
     // Border and theme color transitions
     val targetBorderColor = when {
         isDisconnecting -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.85f)
-        isConnected -> StatusConnectedGreen
+        isConnected -> connectedGreen
         isPaused -> MaterialTheme.colorScheme.tertiary
         isError -> MaterialTheme.colorScheme.error
         isConnecting -> MaterialTheme.colorScheme.tertiary
@@ -385,7 +397,7 @@ fun HeroPowerButton(
             if (animatedGlowAlpha > 0.001f) {
                 androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
                     drawCircle(
-                        color = StatusConnectedGreen.copy(alpha = animatedGlowAlpha),
+                        color = connectedGreen.copy(alpha = animatedGlowAlpha),
                         radius = (buttonSize.toPx() / 2f) + 10.dp.toPx() * (animatedGlowAlpha / 0.16f),
                         center = center
                     )
@@ -401,7 +413,7 @@ fun HeroPowerButton(
                     val radius = (buttonSize.toPx() / 2f) + (14.dp.toPx() * progress)
 
                     drawCircle(
-                        color = StatusConnectedGreen.copy(alpha = alpha),
+                        color = connectedGreen.copy(alpha = alpha),
                         radius = radius,
                         center = center,
                         style = androidx.compose.ui.graphics.drawscope.Stroke(width = stroke)
@@ -585,7 +597,7 @@ fun HeroPowerButton(
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.ExtraBold,
                                 letterSpacing = 1.5.sp,
-                                color = StatusConnectedGreen,
+                                color = connectedGreen,
                                 textAlign = TextAlign.Center
                             )
                         }
@@ -628,10 +640,22 @@ fun HeroPowerButton(
         Spacer(modifier = Modifier.height(10.dp))
 
         // State description badge beneath button
+        val anyProxyRunning = proxyState.socks5Running || proxyState.httpRunning
+        val proxyBindFailed = isConnected && isProxyMode && !anyProxyRunning && !proxyState.error.isNullOrBlank()
+        val proxyPartialWarning = isConnected && isProxyMode && anyProxyRunning && !proxyState.error.isNullOrBlank()
         Text(
             text = when {
                 isDisconnecting -> "Disconnecting..."
-                isConnected -> if (isProxyMode) "Proxy listening" else "System-Wide VPN"
+                isConnected -> if (isProxyMode) {
+                    when {
+                        proxyState.socks5Running && proxyState.httpRunning -> "Proxy listening"
+                        anyProxyRunning -> proxyState.error ?: "Proxy partially running"
+                        !proxyState.error.isNullOrBlank() -> "Proxy error: ${proxyState.error}"
+                        else -> "Proxy starting..."
+                    }
+                } else {
+                    "System-Wide VPN"
+                }
                 isPaused -> "Paused (Battery Saver)"
                 isConnecting -> if (tunnelState is TunnelState.Reconnecting) "Reconnecting..." else "Connecting..."
                 isError -> "Connection failed"
@@ -641,8 +665,9 @@ fun HeroPowerButton(
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium,
             color = when {
-                isConnected -> StatusConnectedGreen
-                isError -> MaterialTheme.colorScheme.error
+                proxyBindFailed || isError -> MaterialTheme.colorScheme.error
+                proxyPartialWarning -> MaterialTheme.colorScheme.tertiary
+                isConnected -> connectedGreen
                 isConnecting -> MaterialTheme.colorScheme.tertiary
                 else -> MaterialTheme.colorScheme.onSurfaceVariant
             },

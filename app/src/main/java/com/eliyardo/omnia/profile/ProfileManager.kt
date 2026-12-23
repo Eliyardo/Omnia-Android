@@ -17,8 +17,10 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Locale
 
 class ProfileManager(private val context: Context) {
 
@@ -27,7 +29,14 @@ class ProfileManager(private val context: Context) {
         private const val PROFILES_DIR = "profiles"
         private const val ACTIVE_PROFILE_FILE = "active_profile_id"
         private const val MAX_PROFILE_BYTES = 1024 * 1024 // 1 MB cap to prevent OOM
-        private val AUTH_USER_PASS_TAG_REGEX = "(?i)</?auth-user-pass>".toRegex()
+        private val AUTH_USER_PASS_TAG_REGEX = Regex("(?i)<\\s*/?\\s*auth-user-pass\\s*>")
+        private val INLINE_OPEN_TAG_REGEX = Regex("^<\\s*([a-z0-9-]+)\\s*>$")
+        private val INLINE_CLOSE_TAG_REGEX = Regex("^<\\s*/\\s*([a-z0-9-]+)\\s*>$")
+        private val NON_AUTH_INLINE_TAGS = setOf(
+            "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2",
+            "dh", "extra-certs", "pkcs12", "secret", "http-proxy-user-pass"
+        )
+        private val WHITESPACE_REGEX = Regex("\\s+")
         private val VALID_HOST_REGEX = Regex("^[a-zA-Z0-9._:\\[\\]-]+$")
         private val VALID_PROTOCOLS = setOf("udp", "tcp", "udp4", "tcp4", "udp6", "tcp6", "udp-client", "tcp-client")
 
@@ -49,17 +58,32 @@ class ProfileManager(private val context: Context) {
             username: String?,
             password: String?
         ): String {
-            // Sanitize CRLF and whitespace; reject invalid hosts or inline block tags instead of silently mutating credentials
-            val safeHost = host.trim().replace("\r", "").replace("\n", "").split(Regex("\\s+")).firstOrNull() ?: ""
-            if (safeHost.isNotBlank() && !VALID_HOST_REGEX.matches(safeHost)) {
+            // Reject line breaks, whitespace in host, invalid port/proto, and inline block tags instead of silently mutating input
+            if (host.contains('\r') || host.contains('\n')) {
+                throw IllegalArgumentException("Server hostname cannot contain line breaks")
+            }
+            val safeHost = host.trim()
+            if (safeHost.isNotBlank() && (safeHost.any { it.isWhitespace() } || !VALID_HOST_REGEX.matches(safeHost))) {
                 throw IllegalArgumentException("Invalid server hostname or IP address")
             }
-            val safeProto = proto.trim().replace("\r", "").replace("\n", "").lowercase()
+            if (safeHost.isNotBlank() && port !in 1..65535) {
+                throw IllegalArgumentException("Port must be between 1 and 65535")
+            }
+            if (proto.contains('\r') || proto.contains('\n')) {
+                throw IllegalArgumentException("Protocol cannot contain line breaks")
+            }
+            val safeProto = proto.trim().lowercase(Locale.ROOT)
             if (safeProto.isNotBlank() && safeProto !in VALID_PROTOCOLS) {
                 throw IllegalArgumentException("Invalid protocol: $safeProto")
             }
-            val safeUsername = username?.trim()?.replace("\r", "")?.replace("\n", "")
-            val safePassword = password?.replace("\r", "")?.replace("\n", "")
+            if (username != null && (username.contains('\r') || username.contains('\n'))) {
+                throw IllegalArgumentException("Username cannot contain line breaks")
+            }
+            if (password != null && (password.contains('\r') || password.contains('\n'))) {
+                throw IllegalArgumentException("Password cannot contain line breaks")
+            }
+            val safeUsername = username?.trim()
+            val safePassword = password
             if (safeUsername != null && AUTH_USER_PASS_TAG_REGEX.containsMatchIn(safeUsername)) {
                 throw IllegalArgumentException("Username cannot contain inline <auth-user-pass> tags")
             }
@@ -71,41 +95,97 @@ class ProfileManager(private val context: Context) {
             var remoteUpdated = false
             var protoUpdated = false
             var hadStandaloneAuth = false
+            var hadInlineAuth = false
+            val preserveExistingAuth = safeUsername == null && safePassword == null
             val cleanedLines = mutableListOf<String>()
 
-            // Track whether each <auth-user-pass> has a matching </auth-user-pass> so paired blocks
-            // never leak passwords starting with '<', 'remote ', or 'proto ' as top-level directives.
-            val hasClosingAuthTag = lines.any { it.trim().lowercase().startsWith("</auth-user-pass>") }
-            var inAuthBlock = false
-
-            for (line in lines) {
+            var inNonAuthInlineTag: String? = null
+            var i = 0
+            while (i < lines.size) {
+                val line = lines[i]
                 val trimmed = line.trim()
-                val lower = trimmed.lowercase()
+                val lower = trimmed.lowercase(Locale.ROOT)
 
-                // Handle inline auth block
-                if (lower.startsWith("<auth-user-pass>")) {
-                    inAuthBlock = true
+                // Preserve non-auth inline blocks (certificates, keys, etc.) verbatim without directive matching
+                if (inNonAuthInlineTag != null) {
+                    cleanedLines.add(line)
+                    val closeMatch = INLINE_CLOSE_TAG_REGEX.matchEntire(lower)
+                    if (closeMatch != null && closeMatch.groupValues[1] == inNonAuthInlineTag) {
+                        inNonAuthInlineTag = null
+                    }
+                    i++
                     continue
                 }
-                if (lower.startsWith("</auth-user-pass>")) {
-                    inAuthBlock = false
-                    continue
-                }
-                if (inAuthBlock) {
-                    if (!hasClosingAuthTag &&
-                        (trimmed.startsWith("<") || lower.startsWith("remote ") || lower.startsWith("proto "))
-                    ) {
-                        inAuthBlock = false
-                    } else {
-                        continue // Skip old username/password lines
+
+                val openMatch = INLINE_OPEN_TAG_REGEX.matchEntire(lower)
+                if (openMatch != null) {
+                    val tag = openMatch.groupValues[1]
+                    if (tag in NON_AUTH_INLINE_TAGS) {
+                        inNonAuthInlineTag = tag
+                        cleanedLines.add(line)
+                        i++
+                        continue
+                    }
+                    if (tag == "auth-user-pass") {
+                        hadInlineAuth = true
+                        // Find closing tag for this specific block
+                        var closeIdx = -1
+                        for (j in i + 1 until lines.size) {
+                            val closeCandidate = lines[j].trim().lowercase(Locale.ROOT)
+                            val closeMatch = INLINE_CLOSE_TAG_REGEX.matchEntire(closeCandidate)
+                            if (closeMatch != null && closeMatch.groupValues[1] == "auth-user-pass") {
+                                closeIdx = j
+                                break
+                            }
+                        }
+                        if (closeIdx >= 0) {
+                            if (preserveExistingAuth) {
+                                for (j in i..closeIdx) cleanedLines.add(lines[j])
+                            }
+                            i = closeIdx + 1
+                            continue
+                        } else {
+                            // Unclosed <auth-user-pass>: stop skipping before next tag or remote/proto directive
+                            var endIdx = i + 1
+                            while (endIdx < lines.size) {
+                                val t = lines[endIdx].trim()
+                                val firstToken = t.split(WHITESPACE_REGEX, limit = 2)[0]
+                                    .lowercase(Locale.ROOT)
+                                    .removePrefix("--")
+                                if (t.startsWith("<") || firstToken == "remote" || firstToken == "proto") {
+                                    break
+                                }
+                                endIdx++
+                            }
+                            if (preserveExistingAuth) {
+                                for (j in i until endIdx) cleanedLines.add(lines[j])
+                            }
+                            i = endIdx
+                            continue
+                        }
                     }
                 }
 
+                // Skip stray closing auth-user-pass tag when not preserving an existing block
+                val strayClose = INLINE_CLOSE_TAG_REGEX.matchEntire(lower)
+                if (strayClose != null && strayClose.groupValues[1] == "auth-user-pass") {
+                    i++
+                    continue
+                }
+
+                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";") || trimmed.startsWith("<")) {
+                    cleanedLines.add(line)
+                    i++
+                    continue
+                }
+
+                val tokens = trimmed.split(WHITESPACE_REGEX)
+                val directive = tokens[0].lowercase(Locale.ROOT).removePrefix("--")
+
                 // Update only the primary remote directive; preserve subsequent remotes for failover
-                if (lower.startsWith("remote ") || lower == "remote") {
+                if (directive == "remote") {
                     if (!remoteUpdated && safeHost.isNotBlank()) {
-                        val tokens = trimmed.split("\\s+".toRegex())
-                        val existingRemoteProto = tokens.getOrNull(3)?.lowercase()
+                        val existingRemoteProto = tokens.getOrNull(3)?.lowercase(Locale.ROOT)
                             ?.takeIf { it.startsWith("udp") || it.startsWith("tcp") }
                         val remoteProtoSuffix = when {
                             safeProto.isNotBlank() && existingRemoteProto != null -> " $safeProto"
@@ -117,34 +197,37 @@ class ProfileManager(private val context: Context) {
                     } else {
                         cleanedLines.add(line)
                     }
+                    i++
                     continue
                 }
 
                 // Update primary proto directive; preserve others
-                if (lower.startsWith("proto ") || lower == "proto") {
+                if (directive == "proto") {
                     if (!protoUpdated && safeProto.isNotBlank()) {
                         cleanedLines.add("proto $safeProto")
                         protoUpdated = true
                     } else {
                         cleanedLines.add(line)
                     }
+                    i++
                     continue
                 }
 
-                val directive = lower.split("\\s+".toRegex())[0]
-
                 // Strip unsupported directives
                 if (directive in OvpnParser.UNSUPPORTED_DIRECTIVES) {
+                    i++
                     continue
                 }
 
                 // Handle standalone auth-user-pass (exact token match so other directives prefixed with auth-user-pass are preserved)
                 if (directive == "auth-user-pass") {
                     hadStandaloneAuth = true
+                    i++
                     continue
                 }
 
                 cleanedLines.add(line)
+                i++
             }
 
             // If remote was not in the file, prepend it
@@ -163,7 +246,7 @@ class ProfileManager(private val context: Context) {
                 cleanedLines.add(safeUsername)
                 cleanedLines.add(safePassword ?: "")
                 cleanedLines.add("</auth-user-pass>")
-            } else if (safeUsername == null && safePassword == null && hadStandaloneAuth) {
+            } else if (preserveExistingAuth && hadStandaloneAuth && !hadInlineAuth) {
                 cleanedLines.add("auth-user-pass")
             }
 
@@ -363,14 +446,50 @@ class ProfileManager(private val context: Context) {
         }
     }
 
+    private fun writeFileAtomically(targetFile: File, bytes: ByteArray) {
+        val stagingDir = File(profilesDir, ".staging")
+        if (!stagingDir.exists()) {
+            stagingDir.mkdirs()
+        }
+        val stagingFile = File(stagingDir, "${targetFile.name}.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(stagingFile).use { output ->
+                output.write(bytes)
+                output.flush()
+                try {
+                    output.fd?.sync()
+                } catch (_: Exception) {}
+            }
+            try {
+                Files.move(
+                    stagingFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    stagingFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        } catch (e: Exception) {
+            if (stagingFile.exists()) {
+                try { stagingFile.delete() } catch (_: Exception) {}
+            }
+            throw e
+        }
+    }
+
     private fun saveProfile(profile: OvpnProfile) {
         // Save encrypted profile content at rest (fails closed)
         writeEncryptedProfile(profile.id, profile.rawContent)
 
-        // Save metadata (strip newlines so line-delimited .meta cannot be corrupted)
+        // Save metadata atomically (strip newlines so line-delimited .meta cannot be corrupted)
         val safeName = profile.name.replace("\r", "").replace("\n", " ").trim().ifEmpty { "Profile" }
         val metaFile = File(profilesDir, "${profile.id}.meta")
-        metaFile.writeText("$safeName\n${profile.importedAt}")
+        writeFileAtomically(metaFile, "$safeName\n${profile.importedAt}".toByteArray(Charsets.UTF_8))
     }
 
     private fun writeEncryptedProfile(id: String, content: String) {
@@ -425,6 +544,11 @@ class ProfileManager(private val context: Context) {
         if (!file.exists()) return null
 
         return try {
+            val fileLength = file.length()
+            if (fileLength <= 0L || fileLength > MAX_PROFILE_BYTES + 4096L) {
+                Log.w(TAG, "Profile $id file size out of safe bounds ($fileLength bytes)")
+                return null
+            }
             val fileBytes = file.readBytes()
             if (fileBytes.isEmpty()) return null
 
@@ -485,7 +609,7 @@ class ProfileManager(private val context: Context) {
             _activeProfile.value = found
             val activeIdFile = File(profilesDir, ACTIVE_PROFILE_FILE)
             if (found != null) {
-                activeIdFile.writeText(profileId)
+                writeFileAtomically(activeIdFile, profileId.toByteArray(Charsets.UTF_8))
             } else {
                 if (activeIdFile.exists()) activeIdFile.delete()
             }
@@ -493,6 +617,7 @@ class ProfileManager(private val context: Context) {
     }
 
     suspend fun deleteProfile(profileId: String) = mutex.withLock {
+        awaitLoaded()
         withContext(Dispatchers.IO) {
             try {
                 val ovpnFile = File(profilesDir, "$profileId.ovpn")
@@ -512,14 +637,16 @@ class ProfileManager(private val context: Context) {
             val updatedProfiles = _profiles.value.filter { it.id != profileId }
             _profiles.value = updatedProfiles
 
-            if (_activeProfile.value?.id == profileId) {
-                val nextActive = updatedProfiles.firstOrNull { !it.isCorrupted }
-                _activeProfile.value = nextActive
-                val activeIdFile = File(profilesDir, ACTIVE_PROFILE_FILE)
-                if (nextActive != null) {
-                    activeIdFile.writeText(nextActive.id)
-                } else {
-                    if (activeIdFile.exists()) activeIdFile.delete()
+            synchronized(activeProfileLock) {
+                if (_activeProfile.value?.id == profileId) {
+                    val nextActive = updatedProfiles.firstOrNull { !it.isCorrupted }
+                    _activeProfile.value = nextActive
+                    val activeIdFile = File(profilesDir, ACTIVE_PROFILE_FILE)
+                    if (nextActive != null) {
+                        writeFileAtomically(activeIdFile, nextActive.id.toByteArray(Charsets.UTF_8))
+                    } else {
+                        if (activeIdFile.exists()) activeIdFile.delete()
+                    }
                 }
             }
         }
@@ -534,6 +661,7 @@ class ProfileManager(private val context: Context) {
         username: String?,
         password: String?
     ): Boolean = mutex.withLock {
+        awaitLoaded()
         withContext(Dispatchers.IO) {
             val oldContent = readEncryptedProfile(id) ?: return@withContext false
             val newContent = try {
@@ -550,10 +678,7 @@ class ProfileManager(private val context: Context) {
             }
 
             val existing = _profiles.value.find { it.id == id }
-            if (existing != null && !existing.remoteHost.equals(profile.remoteHost, ignoreCase = true)) {
-                // Never send credentials saved for a previous server host to a new host
-                com.eliyardo.omnia.security.CredentialStore.getInstance(context).clear(id)
-            }
+            val hostChanged = existing != null && !existing.remoteHost.equals(profile.remoteHost, ignoreCase = true)
             val safeName = newName.replace("\r", "").replace("\n", " ").trim().ifEmpty { existing?.name ?: "Profile" }
             val updatedProfile = profile.copy(
                 id = id,
@@ -565,6 +690,11 @@ class ProfileManager(private val context: Context) {
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to save updated profile", e)
                 return@withContext false
+            }
+
+            if (hostChanged) {
+                // Never send credentials saved for a previous server host to a new host
+                com.eliyardo.omnia.security.CredentialStore.getInstance(context).clear(id)
             }
 
             val updatedList = _profiles.value.map {

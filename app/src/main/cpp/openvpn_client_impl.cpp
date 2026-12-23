@@ -236,45 +236,43 @@ void OpenVpnClientImpl::event(const openvpn::ClientAPI::Event& ev) {
 
     if (ev.name == "CONNECTED") {
         m_engine->requestConnectionInfoFetch();
-        m_engine->callbacks.stateChanged(2, "Connected");
+        m_engine->callbacks.stateChanged(2, "CONNECTED", "Connected");
     } else if (ev.name == "PAUSE") {
-        m_engine->callbacks.stateChanged(5, ev.info.empty() ? "Paused" : ev.info);
+        m_engine->callbacks.stateChanged(5, "PAUSE", ev.info.empty() ? "Paused" : ev.info);
     } else if (ev.name == "RESUME") {
-        m_engine->callbacks.stateChanged(1, "Resuming connection...");
+        m_engine->callbacks.stateChanged(1, "RESUME", "Resuming connection...");
     } else if (ev.name == "DYNAMIC_CHALLENGE") {
         openvpn::ClientAPI::DynamicChallenge dc;
         if (openvpn::ClientAPI::OpenVPNClientHelper::parse_dynamic_challenge(ev.info, dc)) {
             m_engine->callbacks.authRequired("dynamic_challenge", dc.challenge, dc.echo, ev.info);
-            m_engine->callbacks.stateChanged(0, "Verification code required");
+            m_engine->callbacks.stateChanged(0, "DYNAMIC_CHALLENGE", "Verification code required");
         } else {
-            m_engine->callbacks.stateChanged(4, "FATAL: AUTH_FAILED: Could not parse dynamic challenge");
+            m_engine->callbacks.stateChanged(4, "AUTH_FAILED", "Could not parse dynamic challenge");
         }
     } else if (ev.name == "RECONNECTING" || ev.name == "CLIENT_RESTART") {
         // Non-fatal reconnecting events: mapped to state 3 (Reconnecting)
-        m_engine->callbacks.stateChanged(3, "Reconnecting: " + ev.info);
+        m_engine->callbacks.stateChanged(3, ev.name, "Reconnecting: " + ev.info);
     } else if (ev.name == "DISCONNECTED") {
-        m_engine->callbacks.stateChanged(0, "Disconnected");
+        m_engine->callbacks.stateChanged(0, "DISCONNECTED", "Disconnected");
     } else if (ev.name == "RESOLVE") {
-        m_engine->callbacks.stateChanged(1, "Resolving server address...");
+        m_engine->callbacks.stateChanged(1, "RESOLVE", "Resolving server address...");
     } else if (ev.name == "WAIT") {
-        m_engine->callbacks.stateChanged(1, "Waiting for server response...");
+        m_engine->callbacks.stateChanged(1, "WAIT", "Waiting for server response...");
     } else if (ev.name == "AUTH") {
-        m_engine->callbacks.stateChanged(1, "Authenticating with server...");
+        m_engine->callbacks.stateChanged(1, "AUTH", "Authenticating with server...");
     } else if (ev.name == "GET_CONFIG") {
-        m_engine->callbacks.stateChanged(1, "Receiving configuration from server...");
+        m_engine->callbacks.stateChanged(1, "GET_CONFIG", "Receiving configuration from server...");
     } else if (ev.name == "ASSIGN_IP") {
-        m_engine->callbacks.stateChanged(1, "Assigning IP address...");
+        m_engine->callbacks.stateChanged(1, "ASSIGN_IP", "Assigning IP address...");
     } else if (ev.error) {
-        // OpenVPN 3 Core classifies non-fatal errors (TRANSPORT_ERROR, TUN_ERROR) as recoverable,
-        // triggering automatic reconnection within the core.
-        // Only fatal events (ev.fatal == true, AUTH_FAILED, CERT_VERIFY_FAIL) should tear down the session (State 4 Error).
-        if (ev.fatal || ev.name == "AUTH_FAILED" || ev.name == "CERT_VERIFY_FAIL") {
-            m_engine->callbacks.stateChanged(4, "FATAL: " + ev.name + ": " + ev.info);
-        } else if (ev.name == "TRANSPORT_ERROR" || ev.name == "TUN_ERROR") {
+        if (!ev.fatal && (ev.name == "TRANSPORT_ERROR" || ev.name == "TUN_ERROR")) {
             LOGI("[OpenVPN3] Non-fatal error %s, signaling state 3 Reconnecting to allow core automatic recovery", ev.name.c_str());
-            m_engine->callbacks.stateChanged(3, "Reconnecting (" + ev.name + "): " + ev.info);
+            m_engine->callbacks.stateChanged(3, ev.name, "Reconnecting (" + ev.name + "): " + ev.info);
         } else {
-            m_engine->callbacks.stateChanged(4, "ERROR: " + ev.name + ": " + ev.info);
+            // Pass the exact OpenVPN 3 event name so Kotlin classifies recoverability structurally
+            // (e.g. CONNECTION_TIMEOUT / INACTIVE_TIMEOUT remain recoverable; AUTH_FAILED / CERT_VERIFY_FAIL do not).
+            const std::string detail = ev.info.empty() ? ev.name : (ev.name + ": " + ev.info);
+            m_engine->callbacks.stateChanged(4, ev.name, detail);
         }
     }
 }

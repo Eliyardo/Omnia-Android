@@ -35,10 +35,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -73,23 +71,25 @@ fun SettingsScreen(
     BackHandler(onBack = onBack)
 
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
 
     val themeMode by viewModel.themeMode.collectAsState()
     val tunnelMode by viewModel.tunnelMode.collectAsState()
-    val socks5Port by viewModel.settings.socks5Port.collectAsState(initial = AppSettings.DEFAULT_SOCKS5_PORT)
-    val httpPort by viewModel.settings.httpPort.collectAsState(initial = AppSettings.DEFAULT_HTTP_PORT)
+    val socks5PortOrNull by viewModel.settings.socks5Port.collectAsState(initial = null)
+    val socks5Port = socks5PortOrNull ?: AppSettings.DEFAULT_SOCKS5_PORT
+    val httpPortOrNull by viewModel.settings.httpPort.collectAsState(initial = null)
+    val httpPort = httpPortOrNull ?: AppSettings.DEFAULT_HTTP_PORT
     val proxyAuthEnabled by viewModel.settings.proxyAuthEnabled.collectAsState(initial = false)
-    val proxyUsername by viewModel.settings.proxyUsername.collectAsState(initial = "")
-    val proxyPassword by viewModel.settings.proxyPassword.collectAsState(initial = "")
+    val proxyUsernameOrNull by viewModel.settings.proxyUsername.collectAsState(initial = null)
+    val proxyUsername = proxyUsernameOrNull ?: ""
+    val proxyPasswordOrNull by viewModel.settings.proxyPassword.collectAsState(initial = null)
+    val proxyPassword = proxyPasswordOrNull ?: ""
     val proxyPasswordDecryptError by viewModel.settings.proxyPasswordDecryptError.collectAsState(initial = false)
-    val dnsMode by viewModel.settings.dnsMode.collectAsState(initial = AppSettings.DNS_MODE_REMOTE)
     val dnsProvider by viewModel.settings.dnsProvider.collectAsState(initial = AppSettings.DNS_PROVIDER_SERVER)
-    val customDnsPrimary by viewModel.settings.customDnsPrimary.collectAsState(initial = "")
-    val customDnsSecondary by viewModel.settings.customDnsSecondary.collectAsState(initial = "")
-    val customDnsBootstrap by viewModel.settings.customDnsBootstrap.collectAsState(initial = "")
+    val customDnsPrimaryOrNull by viewModel.settings.customDnsPrimary.collectAsState(initial = null)
+    val customDnsSecondaryOrNull by viewModel.settings.customDnsSecondary.collectAsState(initial = null)
+    val customDnsBootstrapOrNull by viewModel.settings.customDnsBootstrap.collectAsState(initial = null)
     val autoReconnect by viewModel.settings.autoReconnect.collectAsState(initial = true)
-    val reconnectDelay by viewModel.settings.reconnectDelaySeconds.collectAsState(initial = 5)
+    val reconnectDelayOrNull by viewModel.settings.reconnectDelaySeconds.collectAsState(initial = null)
     val allowLan by viewModel.settings.allowLan.collectAsState(initial = false)
     val ipv6Enabled by viewModel.settings.ipv6Enabled.collectAsState(initial = true)
     val blockTrafficOnDrop by viewModel.settings.blockTrafficOnDrop.collectAsState(initial = true)
@@ -108,69 +108,139 @@ fun SettingsScreen(
     val bypassLanTun by viewModel.settings.bypassLanTun.collectAsState(initial = true)
 
     val upstreamProxyEnabled by viewModel.settings.upstreamProxyEnabled.collectAsState(initial = false)
-    val upstreamProxyHost by viewModel.settings.upstreamProxyHost.collectAsState(initial = "")
-    val upstreamProxyPort by viewModel.settings.upstreamProxyPort.collectAsState(initial = 8080)
-    val upstreamProxyUsername by viewModel.settings.upstreamProxyUsername.collectAsState(initial = "")
-    val upstreamProxyPassword by viewModel.settings.upstreamProxyPassword.collectAsState(initial = "")
+    val upstreamProxyHostOrNull by viewModel.settings.upstreamProxyHost.collectAsState(initial = null)
+    val upstreamProxyPortOrNull by viewModel.settings.upstreamProxyPort.collectAsState(initial = null)
+    val upstreamProxyUsernameOrNull by viewModel.settings.upstreamProxyUsername.collectAsState(initial = null)
+    val upstreamProxyPasswordOrNull by viewModel.settings.upstreamProxyPassword.collectAsState(initial = null)
+    val upstreamProxyPassword = upstreamProxyPasswordOrNull ?: ""
     val upstreamProxyPasswordDecryptError by viewModel.settings.upstreamProxyPasswordDecryptError.collectAsState(initial = false)
     val upstreamProxyAllowCleartext by viewModel.settings.upstreamProxyAllowCleartext.collectAsState(initial = false)
 
-    var socks5PortText by remember { mutableStateOf(socks5Port.toString()) }
-    var lastSavedSocks5Port by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(socks5Port) {
-        val v = socks5Port.toString()
-        if (lastSavedSocks5Port == null || v != lastSavedSocks5Port) socks5PortText = v
+    var socks5PortText by remember { mutableStateOf(AppSettings.DEFAULT_SOCKS5_PORT.toString()) }
+    var socks5PortLoaded by remember { mutableStateOf(false) }
+    var socks5PortFocused by remember { mutableStateOf(false) }
+    var pendingSocks5Port by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(socks5PortOrNull, socks5PortFocused) {
+        val loaded = socks5PortOrNull?.toString() ?: return@LaunchedEffect
+        if (pendingSocks5Port == loaded) pendingSocks5Port = null
+        if (!socks5PortLoaded || (!socks5PortFocused && pendingSocks5Port == null)) {
+            socks5PortText = loaded
+            socks5PortLoaded = true
+        }
     }
 
-    var httpPortText by remember { mutableStateOf(httpPort.toString()) }
-    var lastSavedHttpPort by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(httpPort) {
-        val v = httpPort.toString()
-        if (lastSavedHttpPort == null || v != lastSavedHttpPort) httpPortText = v
+    var httpPortText by remember { mutableStateOf(AppSettings.DEFAULT_HTTP_PORT.toString()) }
+    var httpPortLoaded by remember { mutableStateOf(false) }
+    var httpPortFocused by remember { mutableStateOf(false) }
+    var pendingHttpPort by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(httpPortOrNull, httpPortFocused) {
+        val loaded = httpPortOrNull?.toString() ?: return@LaunchedEffect
+        if (pendingHttpPort == loaded) pendingHttpPort = null
+        if (!httpPortLoaded || (!httpPortFocused && pendingHttpPort == null)) {
+            httpPortText = loaded
+            httpPortLoaded = true
+        }
     }
 
-    var proxyUserText by remember { mutableStateOf(proxyUsername) }
-    var lastSavedProxyUser by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(proxyUsername) {
-        if (lastSavedProxyUser == null || proxyUsername != lastSavedProxyUser) proxyUserText = proxyUsername
+    var proxyUserText by remember { mutableStateOf("") }
+    var proxyUserLoaded by remember { mutableStateOf(false) }
+    var proxyUserFocused by remember { mutableStateOf(false) }
+    var pendingProxyUser by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(proxyUsernameOrNull, proxyUserFocused) {
+        val loaded = proxyUsernameOrNull ?: return@LaunchedEffect
+        if (pendingProxyUser == loaded) pendingProxyUser = null
+        if (!proxyUserLoaded || (!proxyUserFocused && pendingProxyUser == null)) {
+            proxyUserText = loaded
+            proxyUserLoaded = true
+        }
     }
 
-    var proxyPassText by remember { mutableStateOf(proxyPassword) }
-    var lastSavedProxyPass by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(proxyPassword) {
-        if (lastSavedProxyPass == null || proxyPassword != lastSavedProxyPass) proxyPassText = proxyPassword
+    var proxyPassText by remember { mutableStateOf("") }
+    var proxyPassLoaded by remember { mutableStateOf(false) }
+    var proxyPassFocused by remember { mutableStateOf(false) }
+    var pendingProxyPass by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(proxyPasswordOrNull, proxyPassFocused) {
+        val loaded = proxyPasswordOrNull ?: return@LaunchedEffect
+        if (pendingProxyPass == loaded) pendingProxyPass = null
+        if (!proxyPassLoaded || (!proxyPassFocused && pendingProxyPass == null)) {
+            proxyPassText = loaded
+            proxyPassLoaded = true
+        }
+    }
+    LaunchedEffect(proxyPassText, proxyPassLoaded) {
+        if (!proxyPassLoaded || pendingProxyPass == null || proxyPassText == proxyPassword) return@LaunchedEffect
+        kotlinx.coroutines.delay(300)
+        viewModel.settings.setProxyPassword(proxyPassText)
     }
 
-    var reconnectDelayText by remember { mutableStateOf(reconnectDelay.toString()) }
-    var lastSavedReconnectDelay by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(reconnectDelay) {
-        val v = reconnectDelay.toString()
-        if (lastSavedReconnectDelay == null || v != lastSavedReconnectDelay) reconnectDelayText = v
+    var reconnectDelayText by remember { mutableStateOf("5") }
+    var reconnectDelayLoaded by remember { mutableStateOf(false) }
+    var reconnectDelayFocused by remember { mutableStateOf(false) }
+    var pendingReconnectDelay by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(reconnectDelayOrNull, reconnectDelayFocused) {
+        val loaded = reconnectDelayOrNull?.toString() ?: return@LaunchedEffect
+        if (pendingReconnectDelay == loaded) pendingReconnectDelay = null
+        if (!reconnectDelayLoaded || (!reconnectDelayFocused && pendingReconnectDelay == null)) {
+            reconnectDelayText = loaded
+            reconnectDelayLoaded = true
+        }
     }
 
-    var upstreamHostText by remember { mutableStateOf(upstreamProxyHost) }
-    var lastSavedUpstreamHost by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(upstreamProxyHost) {
-        if (lastSavedUpstreamHost == null || upstreamProxyHost != lastSavedUpstreamHost) upstreamHostText = upstreamProxyHost
+    var upstreamHostText by remember { mutableStateOf("") }
+    var upstreamHostLoaded by remember { mutableStateOf(false) }
+    var upstreamHostFocused by remember { mutableStateOf(false) }
+    var pendingUpstreamHost by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(upstreamProxyHostOrNull, upstreamHostFocused) {
+        val loaded = upstreamProxyHostOrNull ?: return@LaunchedEffect
+        if (pendingUpstreamHost == loaded) pendingUpstreamHost = null
+        if (!upstreamHostLoaded || (!upstreamHostFocused && pendingUpstreamHost == null)) {
+            upstreamHostText = loaded
+            upstreamHostLoaded = true
+        }
     }
 
-    var upstreamPortText by remember { mutableStateOf(upstreamProxyPort.toString()) }
-    var lastSavedUpstreamPort by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(upstreamProxyPort) {
-        val v = upstreamProxyPort.toString()
-        if (lastSavedUpstreamPort == null || v != lastSavedUpstreamPort) upstreamPortText = v
+    var upstreamPortText by remember { mutableStateOf("8080") }
+    var upstreamPortLoaded by remember { mutableStateOf(false) }
+    var upstreamPortFocused by remember { mutableStateOf(false) }
+    var pendingUpstreamPort by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(upstreamProxyPortOrNull, upstreamPortFocused) {
+        val loaded = upstreamProxyPortOrNull?.toString() ?: return@LaunchedEffect
+        if (pendingUpstreamPort == loaded) pendingUpstreamPort = null
+        if (!upstreamPortLoaded || (!upstreamPortFocused && pendingUpstreamPort == null)) {
+            upstreamPortText = loaded
+            upstreamPortLoaded = true
+        }
     }
 
-    var upstreamUserText by remember { mutableStateOf(upstreamProxyUsername) }
-    var lastSavedUpstreamUser by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(upstreamProxyUsername) {
-        if (lastSavedUpstreamUser == null || upstreamProxyUsername != lastSavedUpstreamUser) upstreamUserText = upstreamProxyUsername
+    var upstreamUserText by remember { mutableStateOf("") }
+    var upstreamUserLoaded by remember { mutableStateOf(false) }
+    var upstreamUserFocused by remember { mutableStateOf(false) }
+    var pendingUpstreamUser by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(upstreamProxyUsernameOrNull, upstreamUserFocused) {
+        val loaded = upstreamProxyUsernameOrNull ?: return@LaunchedEffect
+        if (pendingUpstreamUser == loaded) pendingUpstreamUser = null
+        if (!upstreamUserLoaded || (!upstreamUserFocused && pendingUpstreamUser == null)) {
+            upstreamUserText = loaded
+            upstreamUserLoaded = true
+        }
     }
 
-    var upstreamPassText by remember { mutableStateOf(upstreamProxyPassword) }
-    var lastSavedUpstreamPass by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(upstreamProxyPassword) {
-        if (lastSavedUpstreamPass == null || upstreamProxyPassword != lastSavedUpstreamPass) upstreamPassText = upstreamProxyPassword
+    var upstreamPassText by remember { mutableStateOf("") }
+    var upstreamPassLoaded by remember { mutableStateOf(false) }
+    var upstreamPassFocused by remember { mutableStateOf(false) }
+    var pendingUpstreamPass by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(upstreamProxyPasswordOrNull, upstreamPassFocused) {
+        val loaded = upstreamProxyPasswordOrNull ?: return@LaunchedEffect
+        if (pendingUpstreamPass == loaded) pendingUpstreamPass = null
+        if (!upstreamPassLoaded || (!upstreamPassFocused && pendingUpstreamPass == null)) {
+            upstreamPassText = loaded
+            upstreamPassLoaded = true
+        }
+    }
+    LaunchedEffect(upstreamPassText, upstreamPassLoaded) {
+        if (!upstreamPassLoaded || pendingUpstreamPass == null || upstreamPassText == upstreamProxyPassword) return@LaunchedEffect
+        kotlinx.coroutines.delay(300)
+        viewModel.settings.setUpstreamProxyPassword(upstreamPassText)
     }
 
     Scaffold(
@@ -429,26 +499,30 @@ fun SettingsScreen(
                 onSocks5PortChange = { v ->
                     socks5PortText = v
                     v.toIntOrNull()?.let { port ->
-                        if (port in 1024..65535 && port != httpPort) {
-                            lastSavedSocks5Port = port.toString()
+                        val otherPort = httpPortText.toIntOrNull() ?: httpPort
+                        if (port in 1024..65535 && port != otherPort) {
+                            pendingSocks5Port = port.toString()
                             scope.launch { viewModel.settings.setSocks5Port(port) }
                         }
                     }
                 },
+                onSocks5PortFocusChanged = { socks5PortFocused = it },
                 onHttpPortChange = { v ->
                     httpPortText = v
                     v.toIntOrNull()?.let { port ->
-                        if (port in 1024..65535 && port != socks5Port) {
-                            lastSavedHttpPort = port.toString()
+                        val otherPort = socks5PortText.toIntOrNull() ?: socks5Port
+                        if (port in 1024..65535 && port != otherPort) {
+                            pendingHttpPort = port.toString()
                             scope.launch { viewModel.settings.setHttpPort(port) }
                         }
                     }
                 },
+                onHttpPortFocusChanged = { httpPortFocused = it },
                 onResetPorts = {
                     socks5PortText = "10880"
                     httpPortText = "10890"
-                    lastSavedSocks5Port = "10880"
-                    lastSavedHttpPort = "10890"
+                    pendingSocks5Port = "10880"
+                    pendingHttpPort = "10890"
                     scope.launch {
                         viewModel.settings.setSocks5Port(10880)
                         viewModel.settings.setHttpPort(10890)
@@ -459,54 +533,61 @@ fun SettingsScreen(
                         viewModel.settings.setProxyAuthEnabled(enabled)
                         if (!enabled && allowLan) {
                             viewModel.settings.setAllowLan(false)
-                            viewModel.settings.setBindAddress("127.0.0.1")
                         }
                     }
                 },
                 onProxyUsernameChange = { v ->
                     proxyUserText = v
-                    lastSavedProxyUser = v.trim()
+                    pendingProxyUser = v.trim()
                     scope.launch { viewModel.settings.setProxyUsername(v) }
                 },
+                onProxyUserFocusChanged = { proxyUserFocused = it },
                 onProxyPasswordChange = { v ->
                     proxyPassText = v
-                    lastSavedProxyPass = v
-                    scope.launch { viewModel.settings.setProxyPassword(v) }
+                    pendingProxyPass = v
+                },
+                onProxyPassFocusChanged = { focused ->
+                    proxyPassFocused = focused
+                    if (!focused && pendingProxyPass != null && pendingProxyPass != proxyPassword) {
+                        val toSave = pendingProxyPass!!
+                        scope.launch { viewModel.settings.setProxyPassword(toSave) }
+                    }
                 },
                 onUpstreamEnabledChange = { enabled ->
-                    scope.launch {
-                        viewModel.settings.setUpstreamProxy(
-                            enabled = enabled,
-                            host = upstreamHostText,
-                            port = upstreamPortText.toIntOrNull() ?: 8080,
-                            username = upstreamUserText,
-                            password = upstreamPassText
-                        )
-                    }
+                    scope.launch { viewModel.settings.setUpstreamProxyEnabled(enabled) }
                 },
                 onUpstreamHostChange = { v ->
                     upstreamHostText = v
-                    lastSavedUpstreamHost = v.trim()
+                    pendingUpstreamHost = v.trim()
                     scope.launch { viewModel.settings.setUpstreamProxyHost(v) }
                 },
+                onUpstreamHostFocusChanged = { upstreamHostFocused = it },
                 onUpstreamPortChange = { v ->
                     upstreamPortText = v
                     v.toIntOrNull()?.let { p ->
                         if (p in 1..65535) {
-                            lastSavedUpstreamPort = p.toString()
+                            pendingUpstreamPort = p.toString()
                             scope.launch { viewModel.settings.setUpstreamProxyPort(p) }
                         }
                     }
                 },
+                onUpstreamPortFocusChanged = { upstreamPortFocused = it },
                 onUpstreamUserChange = { v ->
                     upstreamUserText = v
-                    lastSavedUpstreamUser = v.trim()
+                    pendingUpstreamUser = v.trim()
                     scope.launch { viewModel.settings.setUpstreamProxyUsername(v) }
                 },
+                onUpstreamUserFocusChanged = { upstreamUserFocused = it },
                 onUpstreamPassChange = { v ->
                     upstreamPassText = v
-                    lastSavedUpstreamPass = v
-                    scope.launch { viewModel.settings.setUpstreamProxyPassword(v) }
+                    pendingUpstreamPass = v
+                },
+                onUpstreamPassFocusChanged = { focused ->
+                    upstreamPassFocused = focused
+                    if (!focused && pendingUpstreamPass != null && pendingUpstreamPass != upstreamProxyPassword) {
+                        val toSave = pendingUpstreamPass!!
+                        scope.launch { viewModel.settings.setUpstreamProxyPassword(toSave) }
+                    }
                 },
                 onUpstreamCleartextChange = { allowed ->
                     scope.launch { viewModel.settings.setUpstreamProxyAllowCleartext(allowed) }
@@ -516,9 +597,9 @@ fun SettingsScreen(
             // ================= SECTION 4: DNS CONFIGURATION =================
             SettingsDnsSection(
                 dnsProvider = dnsProvider,
-                customDnsPrimary = customDnsPrimary,
-                customDnsSecondary = customDnsSecondary,
-                customDnsBootstrap = customDnsBootstrap,
+                customDnsPrimary = customDnsPrimaryOrNull,
+                customDnsSecondary = customDnsSecondaryOrNull,
+                customDnsBootstrap = customDnsBootstrapOrNull,
                 onProviderChange = { id -> scope.launch { viewModel.settings.setDnsProvider(id) } },
                 onProtocolChange = { proto -> scope.launch { viewModel.settings.setCustomDnsProtocol(proto) } },
                 onEndpointsChange = { prim, sec -> scope.launch { viewModel.settings.setCustomDns(prim, sec) } },
@@ -553,14 +634,13 @@ fun SettingsScreen(
                         onCheckedChange = { enabled ->
                             scope.launch {
                                 viewModel.settings.setAllowLan(enabled)
-                                viewModel.settings.setBindAddress(if (enabled) "0.0.0.0" else "127.0.0.1")
                             }
                         }
                     )
                 }
 
                 if (allowLan) {
-                    val isEffectiveLan = proxyAuthEnabled && proxyUserText.isNotBlank() && proxyPassText.isNotBlank()
+                    val isEffectiveLan = proxyAuthEnabled && proxyUserText.isNotBlank() && proxyPassText.isNotBlank() && !proxyPasswordDecryptError
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = if (isEffectiveLan) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer
@@ -577,9 +657,13 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = if (isEffectiveLan) {
-                                    "LAN sharing active: Bound to 0.0.0.0 with proxy authentication enabled."
+                                    "LAN sharing active: Bound to 0.0.0.0 with proxy authentication enabled. Note: HTTP Basic and SOCKS5 username/password auth travel unencrypted over your local network — use only on trusted Wi-Fi."
                                 } else {
-                                    "Security Warning: Anyone on your local Wi-Fi can connect without credentials. Enabling Proxy Authentication above is recommended."
+                                    when {
+                                        proxyPasswordDecryptError -> "LAN access paused: Bound to 127.0.0.1 because the stored proxy password could not be decrypted. Re-enter it above."
+                                        proxyAuthEnabled -> "LAN access paused: Bound to 127.0.0.1 until both proxy username and password are entered above."
+                                        else -> "LAN access paused: Bound to 127.0.0.1 until Proxy Authentication (username and password) is enabled above."
+                                    }
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isEffectiveLan) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer
@@ -639,11 +723,12 @@ fun SettingsScreen(
                     reconnectDelayText = v
                     v.toIntOrNull()?.let { delay ->
                         if (delay in 1..120) {
-                            lastSavedReconnectDelay = delay.toString()
+                            pendingReconnectDelay = delay.toString()
                             scope.launch { viewModel.settings.setReconnectDelay(delay) }
                         }
                     }
                 },
+                onReconnectDelayFocusChanged = { reconnectDelayFocused = it },
                 onBlockTrafficOnDropChange = { enabled -> scope.launch { viewModel.settings.setBlockTrafficOnDrop(enabled) } },
                 onSeamlessTunnelChange = { enabled -> scope.launch { viewModel.settings.setSeamlessTunnel(enabled) } },
                 onBatterySaverChange = { enabled -> scope.launch { viewModel.settings.setBatterySaver(enabled) } },
@@ -698,7 +783,9 @@ fun SettingsScreen(
                                 context.startActivity(
                                     android.content.Intent(android.provider.Settings.ACTION_VPN_SETTINGS)
                                 )
-                            } catch (_: Exception) {}
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "Unable to open system VPN settings", Toast.LENGTH_SHORT).show()
+                            }
                         }
                         .padding(vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -763,7 +850,8 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Version ${com.eliyardo.omnia.BuildConfig.VERSION_NAME} · Release Build",
+                                text = "Version ${com.eliyardo.omnia.BuildConfig.VERSION_NAME}" +
+                                    if (com.eliyardo.omnia.BuildConfig.DEBUG) " · Debug Build" else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -799,7 +887,6 @@ fun SettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                     // GitHub / Source Code row
-                    val context = androidx.compose.ui.platform.LocalContext.current
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -811,7 +898,9 @@ fun SettingsScreen(
                                         android.net.Uri.parse("https://github.com/Eliyardo/Omnia-Android")
                                     )
                                     context.startActivity(intent)
-                                } catch (_: Exception) {}
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "No browser available to open link", Toast.LENGTH_SHORT).show()
+                                }
                             }
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,

@@ -23,6 +23,16 @@ class ProfileUrlFetcherTest {
         assertNull(ProfileUrlFetcher.validateHttpsUrl("https://100.64.0.1/client.ovpn"))
         assertNull(ProfileUrlFetcher.validateHttpsUrl("https://[::1]/client.ovpn"))
         assertNull(ProfileUrlFetcher.validateHttpsUrl("https://[fc00::1]/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://198.18.0.1/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://192.0.0.1/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://255.255.255.255/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://[64:ff9b::1]/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://[2002::1]/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://[2001::1]/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://[::127.0.0.1]/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://2130706433/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://0x7f000001/client.ovpn"))
+        assertNull(ProfileUrlFetcher.validateHttpsUrl("https://0177.0.0.1/client.ovpn"))
         assertNull(ProfileUrlFetcher.validateHttpsUrl(""))
     }
 

@@ -69,13 +69,28 @@ object VpnRoutePolicy {
         }
 
         val excluded = linkedSetOf<RouteEntry>()
+        val protectedDnsIps = if (customDnsInterceptActive) {
+            buildSet {
+                add(TUN_DNS_INTERCEPT_IP)
+                addAll(customDnsUpstreamIps.map { it.trim() }.filter { it.isNotEmpty() })
+            }
+        } else emptySet()
         for (ex in excludedRoutes) {
-            parseCidr(ex)?.let { excluded.add(it) }
+            val parsed = parseCidr(ex) ?: continue
+            // Never let server-pushed exclusions punch out default routes or active DNS intercept/upstream routes
+            if (parsed.prefix == 0) continue
+            if (isIpv6Blackhole && parsed.address.contains(':')) continue
+            if (parsed.address in protectedDnsIps) continue
+            excluded.add(parsed)
         }
         if (bypassLanTun) {
-            val lanList = localSubnets.ifEmpty { listOf("169.254.0.0/16", "fe80::/10") }
+            val lanList = localSubnets.toMutableList()
+            if (lanList.none { !it.contains(':') }) lanList.add("169.254.0.0/16")
+            if (lanList.none { it.contains(':') }) lanList.add("fe80::/10")
             for (ex in lanList) {
-                parseCidr(ex)?.let { excluded.add(it) }
+                val parsed = parseCidr(ex) ?: continue
+                if (parsed.prefix == 0) continue
+                excluded.add(parsed)
             }
         }
 
@@ -90,10 +105,9 @@ object VpnRoutePolicy {
             hostDnsRoutes.addAll(customDnsUpstreamIps)
             hostDnsRoutes.addAll(pushedDns)
         } else if (pushedDns.isNotEmpty()) {
-            // Never register IPv6 DNS servers when IPv6 is blackholed to fd00::1
-            val usablePushed = pushedDns.filter { raw ->
-                val ip = raw.trim()
-                ip.isNotEmpty() && (!isIpv6Blackhole || !ip.contains(':'))
+            // Validate every server-pushed DNS entry before suppressing FALLBACK_DNS_IP
+            val usablePushed = pushedDns.map { it.trim() }.filter { ip ->
+                ip.isNotEmpty() && AppSettings.isValidIpAddress(ip) && (!isIpv6Blackhole || !ip.contains(':'))
             }
             dnsServers.addAll(usablePushed)
             hostDnsRoutes.addAll(usablePushed)
@@ -151,7 +165,9 @@ object VpnRoutePolicy {
         if (parts.size != 2) return null
         val ip = parts[0].trim()
         val pfx = parts[1].trim().toIntOrNull() ?: return null
-        if (ip.isEmpty() || pfx !in 0..128) return null
+        if (!AppSettings.isValidIpAddress(ip)) return null
+        val maxPrefix = if (ip.contains(':')) 128 else 32
+        if (pfx !in 0..maxPrefix) return null
         return RouteEntry(ip, pfx)
     }
 }

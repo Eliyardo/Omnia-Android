@@ -144,4 +144,63 @@ class VpnRoutePolicyTest {
         assertTrue(customPlan.routes.contains(VpnRoutePolicy.RouteEntry("149.112.112.112", 32)))
         assertTrue(customPlan.routes.contains(VpnRoutePolicy.RouteEntry("10.9.0.1", 32)))
     }
+
+    @Test
+    fun invalidPushedDns_triggersFallbackAndUnsafeExcludedRoutesAreRejected() {
+        val fallbackPlan = VpnRoutePolicy.computePlan(
+            assignedIp = "10.8.0.2",
+            prefix = 24,
+            assignedIpv6 = null,
+            ipv6Prefix = 0,
+            ipv6Enabled = false,
+            pushedDns = listOf("not-an-ip", "999.999.1.1"),
+            pushedRoutes = emptyList(),
+            rerouteGwIpv4 = false,
+            excludedRoutes = emptyList(),
+            bypassLanTun = false,
+            localSubnets = emptyList(),
+            customDnsInterceptActive = false,
+            splitTunnelEnabled = false,
+            splitTunnelMode = AppSettings.SPLIT_TUNNEL_ALLOWLIST,
+            splitTunnelApps = emptySet(),
+            appPackageName = "com.eliyardo.omnia"
+        )
+        assertTrue(fallbackPlan.usedFallbackDns)
+        assertEquals(listOf("1.1.1.1"), fallbackPlan.dnsServers)
+
+        val plan = VpnRoutePolicy.computePlan(
+            assignedIp = "10.8.0.2",
+            prefix = 24,
+            assignedIpv6 = null,
+            ipv6Prefix = 0,
+            ipv6Enabled = false,
+            pushedDns = emptyList(),
+            pushedRoutes = emptyList(),
+            rerouteGwIpv4 = false,
+            excludedRoutes = listOf(
+                "0.0.0.0/0",
+                "::/0",
+                "10.0.0.1/33",
+                "2001:db8::/64",
+                "${VpnRoutePolicy.TUN_DNS_INTERCEPT_IP}/32",
+                "9.9.9.9/32",
+                "192.168.10.0/24"
+            ),
+            bypassLanTun = false,
+            localSubnets = emptyList(),
+            customDnsInterceptActive = true,
+            customDnsUpstreamIps = listOf("9.9.9.9"),
+            splitTunnelEnabled = false,
+            splitTunnelMode = AppSettings.SPLIT_TUNNEL_ALLOWLIST,
+            splitTunnelApps = emptySet(),
+            appPackageName = "com.eliyardo.omnia"
+        )
+
+        assertFalse(plan.excludedRoutes.any { it.prefix == 0 })
+        assertFalse(plan.excludedRoutes.any { it.prefix > 32 && !it.address.contains(':') })
+        assertFalse(plan.excludedRoutes.any { it.address.contains(':') })
+        assertFalse(plan.excludedRoutes.any { it.address == VpnRoutePolicy.TUN_DNS_INTERCEPT_IP })
+        assertFalse(plan.excludedRoutes.any { it.address == "9.9.9.9" })
+        assertTrue(plan.excludedRoutes.contains(VpnRoutePolicy.RouteEntry("192.168.10.0", 24)))
+    }
 }

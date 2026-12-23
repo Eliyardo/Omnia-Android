@@ -2,9 +2,13 @@ package com.eliyardo.omnia.tunnel
 
 import android.util.Log
 import com.eliyardo.omnia.BuildConfig
+import com.eliyardo.omnia.service.TunnelEventClassifier
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -25,8 +29,20 @@ class TunnelEngine {
     @Volatile
     private var nativeHandle: Long = 0L
     private val handleLock = java.util.concurrent.locks.ReentrantReadWriteLock()
+    private val stateLock = Any()
     private val _state = MutableStateFlow<TunnelState>(TunnelState.Disconnected)
     val state: StateFlow<TunnelState> = _state.asStateFlow()
+
+    data class NativeStateEvent(
+        val code: Int,
+        val eventName: String,
+        val message: String,
+        val isRecoverable: Boolean = false
+    )
+
+    // Unbounded FIFO channel ensures back-to-back Error -> Disconnected events are never dropped
+    private val _stateEvents = Channel<NativeStateEvent>(Channel.UNLIMITED)
+    val stateEvents: Flow<NativeStateEvent> = _stateEvents.receiveAsFlow()
 
     private val _connectionInfo = MutableStateFlow<TunnelConnectionInfo?>(null)
     val connectionInfo: StateFlow<TunnelConnectionInfo?> = _connectionInfo.asStateFlow()
@@ -57,6 +73,7 @@ class TunnelEngine {
     interface TunnelConnectionCallback {
         fun onConnected(connId: Int)
         fun onDataReceived(connId: Int, data: ByteArray, offset: Int, length: Int)
+        fun onSendReady(connId: Int) {}
         fun onConnectionClosed(connId: Int, reason: String)
         fun onError(connId: Int, error: String)
     }
@@ -202,6 +219,17 @@ class TunnelEngine {
             handleLock.readLock().unlock()
         }
     }
+
+    fun reconnectCore() {
+        if (!handleLock.readLock().tryLock()) return
+        try {
+            if (nativeHandle != 0L) {
+                nativeReconnect(nativeHandle)
+            }
+        } finally {
+            handleLock.readLock().unlock()
+        }
+    }
     
     fun destroy() {
         cancelPendingDns()
@@ -211,7 +239,15 @@ class TunnelEngine {
             val handle = nativeHandle
             nativeHandle = 0L
             nativeDestroy(handle)
-            _state.value = TunnelState.Disconnected
+            synchronized(stateLock) {
+                _state.value = TunnelState.Disconnected
+            }
+            _connectionInfo.value = null
+            _authChallenge.value = null
+            lastStatsTime = 0L
+            lastBytesIn = 0L
+            lastBytesOut = 0L
+            _stats.value = TrafficStats()
             connectionCallbacks.clear()
             udpConnectionCallbacks.clear()
             connIdToCallbackId.clear()
@@ -323,31 +359,44 @@ class TunnelEngine {
     // --- JNI callbacks (called from native code) ---
     
     @androidx.annotation.Keep
-    fun onVpnStateChanged(state: Int, message: String) {
-        if (BuildConfig.DEBUG) Log.d(TAG, "VPN state changed: $state - $message")
+    fun onVpnStateChanged(state: Int, eventName: String, message: String) {
+        if (BuildConfig.DEBUG) Log.d(TAG, "VPN state changed: $state [$eventName] - $message")
         TunnelLogBuffer.log(
             level = if (state == 4) TunnelLogBuffer.LEVEL_ERROR else TunnelLogBuffer.LEVEL_INFO,
             tag = "State",
-            message = message.ifBlank { "State=$state" }
+            message = message.ifBlank { eventName.ifBlank { "State=$state" } }
         )
-        _state.value = when (state) {
-            0 -> {
-                _connectionInfo.value = null
-                TunnelState.Disconnected
+        val isRecoverable = if (state == 4) TunnelEventClassifier.isRecoverableError(eventName) else false
+        synchronized(stateLock) {
+            _stateEvents.trySend(NativeStateEvent(state, eventName, message, isRecoverable))
+            if (state == 0 && eventName == "DISCONNECTING") {
+                return
             }
-            1 -> TunnelState.Connecting(message)
-            2 -> TunnelState.Connected(serverAddress = message)
-            3 -> TunnelState.Reconnecting(reason = message)
-            5 -> TunnelState.Paused(reason = message)
-            4 -> {
-                _connectionInfo.value = null
-                val isRecoverable = !message.contains("AUTH_FAILED", ignoreCase = true) &&
-                        !message.contains("Config error", ignoreCase = true) &&
-                        !message.contains("FATAL", ignoreCase = true) &&
-                        !message.contains("Certificate", ignoreCase = true)
-                TunnelState.Error(message, isRecoverable = isRecoverable)
+            val prev = _state.value
+            _state.value = when (state) {
+                0 -> {
+                    // Do not let a trailing native DISCONNECTED clear an active Error state or challenge prompt.
+                    // Explicit user disconnects reset _state inside disconnect().
+                    if (prev is TunnelState.Error &&
+                        eventName != "DYNAMIC_CHALLENGE" &&
+                        eventName != "NEED_CREDS"
+                    ) {
+                        prev
+                    } else {
+                        _connectionInfo.value = null
+                        TunnelState.Disconnected
+                    }
+                }
+                1 -> TunnelState.Connecting(message)
+                2 -> TunnelState.Connected(serverAddress = message)
+                3 -> TunnelState.Reconnecting(reason = message)
+                5 -> TunnelState.Paused(reason = message)
+                4 -> {
+                    _connectionInfo.value = null
+                    TunnelState.Error(message, isRecoverable = isRecoverable)
+                }
+                else -> TunnelState.Error("Unknown state: $state", isRecoverable = false)
             }
-            else -> TunnelState.Error("Unknown state: $state", isRecoverable = false)
         }
     }
 
@@ -406,6 +455,11 @@ class TunnelEngine {
     }
 
     @androidx.annotation.Keep
+    fun onTunnelSendReady(connId: Int, callbackId: Long) {
+        connectionCallbacks[callbackId]?.onSendReady(connId)
+    }
+
+    @androidx.annotation.Keep
     fun onTunnelUdpDataReceived(connId: Int, callbackId: Long, remoteHost: String, remotePort: Int, data: ByteArray, offset: Int, length: Int) {
         udpConnectionCallbacks[callbackId]?.onUdpDataReceived(connId, remoteHost, remotePort, data, offset, length)
     }
@@ -422,12 +476,12 @@ class TunnelEngine {
 
     @androidx.annotation.Keep
     fun onStatsUpdated(bytesIn: Long, bytesOut: Long) {
-        val now = System.currentTimeMillis()
-        val dt = if (lastStatsTime > 0) (now - lastStatsTime) / 1000.0 else 1.0
-        val inSpeed = if (dt > 0 && lastStatsTime > 0) ((bytesIn - lastBytesIn) / dt).toLong().coerceAtLeast(0) else 0L
-        val outSpeed = if (dt > 0 && lastStatsTime > 0) ((bytesOut - lastBytesOut) / dt).toLong().coerceAtLeast(0) else 0L
+        val nowNs = System.nanoTime()
+        val dt = if (lastStatsTime > 0L) (nowNs - lastStatsTime) / 1_000_000_000.0 else 1.0
+        val inSpeed = if (dt > 0.0 && lastStatsTime > 0L) ((bytesIn - lastBytesIn) / dt).toLong().coerceAtLeast(0) else 0L
+        val outSpeed = if (dt > 0.0 && lastStatsTime > 0L) ((bytesOut - lastBytesOut) / dt).toLong().coerceAtLeast(0) else 0L
 
-        lastStatsTime = now
+        lastStatsTime = nowNs
         lastBytesIn = bytesIn
         lastBytesOut = bytesOut
 
@@ -441,12 +495,13 @@ class TunnelEngine {
     
     @androidx.annotation.Keep
     fun onLog(level: Int, message: String) {
+        val sanitized = TunnelLogBuffer.sanitize(message)
         TunnelLogBuffer.log(level, "Core", message)
         when {
-            level <= 1 -> Log.e(TAG, message)
-            level == 2 -> Log.w(TAG, message)
-            level == 3 && BuildConfig.DEBUG -> Log.i(TAG, message)
-            BuildConfig.DEBUG -> Log.d(TAG, message)
+            level <= 1 -> Log.e(TAG, sanitized)
+            level == 2 -> Log.w(TAG, sanitized)
+            level == 3 && BuildConfig.DEBUG -> Log.i(TAG, sanitized)
+            BuildConfig.DEBUG -> Log.d(TAG, sanitized)
         }
     }
 
@@ -456,6 +511,17 @@ class TunnelEngine {
         try {
             if (nativeHandle != 0L) {
                 nativeAcknowledgeData(nativeHandle, connId, length)
+            }
+        } finally {
+            handleLock.readLock().unlock()
+        }
+    }
+
+    fun shutdownWrite(connId: Int) {
+        if (!handleLock.readLock().tryLock()) return
+        try {
+            if (nativeHandle != 0L) {
+                nativeShutdownWrite(nativeHandle, connId)
             }
         } finally {
             handleLock.readLock().unlock()
@@ -558,12 +624,14 @@ class TunnelEngine {
     private external fun nativeDisconnect(handle: Long)
     private external fun nativePause(handle: Long, reason: String)
     private external fun nativeResume(handle: Long)
+    private external fun nativeReconnect(handle: Long)
     private external fun nativeDestroy(handle: Long)
     private external fun nativeSetCustomDns(handle: Long, dns1: String, dns2: String)
     private external fun nativeCancelPendingDns(handle: Long)
     private external fun nativeOpenConnection(handle: Long, host: String, port: Int, callbackId: Long): Int
     private external fun nativeSendData(handle: Long, connId: Int, data: ByteArray, offset: Int, length: Int): Int
     private external fun nativeAcknowledgeData(handle: Long, connId: Int, length: Int)
+    private external fun nativeShutdownWrite(handle: Long, connId: Int)
     private external fun nativeCloseConnection(handle: Long, connId: Int)
     private external fun nativeOpenUdpConnection(handle: Long, callbackId: Long): Int
     private external fun nativeSendUdpData(handle: Long, connId: Int, host: String, port: Int, data: ByteArray, offset: Int, length: Int): Int

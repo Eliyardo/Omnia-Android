@@ -19,36 +19,66 @@ data class ConnectionSettingsSnapshot(
     val ipv6Enabled: Boolean,
     val allowLan: Boolean,
     val bypassLanTun: Boolean,
+    val blockTrafficOnDrop: Boolean,
+    val splitTunnelEnabled: Boolean,
+    val splitTunnelMode: String,
+    val splitTunnelApps: Set<String>,
+    val batterySaver: Boolean,
+    val captivePortalDetection: Boolean,
     val upstreamProxyEnabled: Boolean,
     val upstreamProxyHost: String,
     val upstreamProxyPort: Int,
     val upstreamProxyUser: String,
     val upstreamProxyPass: String,
     val upstreamProxyAllowCleartext: Boolean,
+    val upstreamProxyPasswordDecryptError: Boolean,
     val seamlessTunnel: Boolean,
     val isRemoteDns: Boolean
 ) {
     companion object {
         suspend fun load(settings: AppSettings, forceTunMode: Boolean = false): ConnectionSettingsSnapshot {
-            val isTun = forceTunMode || settings.tunnelMode.first() == AppSettings.TUNNEL_MODE_TUN
-            val upstreamEnabled = settings.upstreamProxyEnabled.first()
+            val prefs = settings.readSnapshotPreferences()
+            val isTun = forceTunMode || (prefs[AppSettings.TUNNEL_MODE] ?: AppSettings.TUNNEL_MODE_TUN) == AppSettings.TUNNEL_MODE_TUN
+            val upstreamEnabled = prefs[AppSettings.UPSTREAM_PROXY_ENABLED] ?: false
+            val rawUpstreamPass = if (upstreamEnabled) prefs[AppSettings.UPSTREAM_PROXY_PASSWORD].orEmpty() else ""
+            val upstreamPassRes = if (upstreamEnabled && rawUpstreamPass.isNotEmpty()) {
+                com.eliyardo.omnia.security.KeystoreHelper.decryptWithResultAndLegacyFallback(
+                    rawUpstreamPass, AppSettings.UPSTREAM_PROXY_PASSWORD_AAD
+                ).first
+            } else {
+                com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Empty()
+            }
+            val upstreamPass = if (upstreamPassRes is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success) {
+                upstreamPassRes.decryptedText
+            } else ""
+            val upstreamDecryptErr = upstreamEnabled &&
+                upstreamPassRes !is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Success &&
+                upstreamPassRes !is com.eliyardo.omnia.security.KeystoreHelper.DecryptionResult.Empty
+
             return ConnectionSettingsSnapshot(
                 isTunMode = isTun,
-                securityLevel = settings.securityLevel.first(),
-                enforceTls13 = settings.enforceTls13.first(),
-                protoOverride = settings.vpnProtocolOverride.first(),
-                connTimeout = settings.connectionTimeout.first(),
-                ipv6Enabled = settings.ipv6Enabled.first(),
-                allowLan = settings.allowLan.first(),
-                bypassLanTun = settings.bypassLanTun.first(),
+                securityLevel = prefs[AppSettings.SECURITY_LEVEL] ?: AppSettings.SECURITY_LEVEL_PREFERRED,
+                enforceTls13 = prefs[AppSettings.ENFORCE_TLS_1_3] ?: false,
+                protoOverride = prefs[AppSettings.VPN_PROTOCOL_OVERRIDE] ?: AppSettings.PROTO_ADAPTIVE,
+                connTimeout = prefs[AppSettings.CONNECTION_TIMEOUT] ?: AppSettings.TIMEOUT_1M,
+                ipv6Enabled = prefs[AppSettings.IPV6_ENABLED] ?: true,
+                allowLan = prefs[AppSettings.ALLOW_LAN] ?: false,
+                bypassLanTun = prefs[AppSettings.BYPASS_LAN_TUN] ?: true,
+                blockTrafficOnDrop = prefs[AppSettings.BLOCK_TRAFFIC_ON_DROP] ?: true,
+                splitTunnelEnabled = prefs[AppSettings.SPLIT_TUNNEL_ENABLED] ?: false,
+                splitTunnelMode = prefs[AppSettings.SPLIT_TUNNEL_MODE] ?: AppSettings.SPLIT_TUNNEL_ALLOWLIST,
+                splitTunnelApps = prefs[AppSettings.SPLIT_TUNNEL_APPS] ?: emptySet(),
+                batterySaver = prefs[AppSettings.BATTERY_SAVER] ?: false,
+                captivePortalDetection = prefs[AppSettings.CAPTIVE_PORTAL_DETECTION] ?: true,
                 upstreamProxyEnabled = upstreamEnabled,
-                upstreamProxyHost = if (upstreamEnabled) settings.upstreamProxyHost.first() else "",
-                upstreamProxyPort = if (upstreamEnabled) settings.upstreamProxyPort.first() else 0,
-                upstreamProxyUser = if (upstreamEnabled) settings.upstreamProxyUsername.first() else "",
-                upstreamProxyPass = if (upstreamEnabled) settings.upstreamProxyPassword.first() else "",
-                upstreamProxyAllowCleartext = settings.upstreamProxyAllowCleartext.first(),
-                seamlessTunnel = settings.seamlessTunnel.first(),
-                isRemoteDns = settings.dnsMode.first() == AppSettings.DNS_MODE_REMOTE
+                upstreamProxyHost = if (upstreamEnabled) prefs[AppSettings.UPSTREAM_PROXY_HOST].orEmpty() else "",
+                upstreamProxyPort = if (upstreamEnabled) (prefs[AppSettings.UPSTREAM_PROXY_PORT] ?: 8080) else 0,
+                upstreamProxyUser = if (upstreamEnabled) prefs[AppSettings.UPSTREAM_PROXY_USERNAME].orEmpty() else "",
+                upstreamProxyPass = upstreamPass,
+                upstreamProxyAllowCleartext = prefs[AppSettings.UPSTREAM_PROXY_ALLOW_CLEARTEXT] ?: false,
+                upstreamProxyPasswordDecryptError = upstreamDecryptErr,
+                seamlessTunnel = prefs[AppSettings.SEAMLESS_TUNNEL] ?: true,
+                isRemoteDns = (prefs[AppSettings.DNS_MODE] ?: AppSettings.DNS_MODE_REMOTE) == AppSettings.DNS_MODE_REMOTE
             )
         }
     }

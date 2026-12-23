@@ -266,12 +266,12 @@ internal fun LicensesDialog(onDismiss: () -> Unit) {
                 LicenseItem(
                     name = "Omnia Client",
                     license = "GNU Affero General Public License v3.0 (AGPL-3.0)",
-                    copyright = "Copyright © 2024 Eliyardo & Omnia Contributors"
+                    copyright = "Copyright © 2024-2026 Eliyardo & Omnia Contributors"
                 )
                 LicenseItem(
                     name = "OpenVPN 3 Core Library",
                     license = "AGPL-3.0 / MPL-2.0 (with OpenSSL Exception)",
-                    copyright = "Copyright © 2012-2024 OpenVPN Inc."
+                    copyright = "Copyright © 2012-2026 OpenVPN Inc."
                 )
                 LicenseItem(
                     name = "lwIP (Lightweight IP)",
@@ -279,9 +279,9 @@ internal fun LicensesDialog(onDismiss: () -> Unit) {
                     copyright = "Copyright © 2001-2004 Swedish Institute of Computer Science"
                 )
                 LicenseItem(
-                    name = "OpenSSL (KDAB Android Port)",
+                    name = "OpenSSL 3.5.10 LTS",
                     license = "Apache-2.0",
-                    copyright = "Copyright © 1998-2023 The OpenSSL Project Authors\nCopyright © 2013-2023 KDAB"
+                    copyright = "Copyright © 1998-2026 The OpenSSL Project Authors"
                 )
                 LicenseItem(
                     name = "Asio C++ Library",
@@ -301,7 +301,7 @@ internal fun LicensesDialog(onDismiss: () -> Unit) {
                 LicenseItem(
                     name = "AndroidX & Jetpack Compose",
                     license = "Apache-2.0",
-                    copyright = "Copyright © 2005-2024 The Android Open Source Project"
+                    copyright = "Copyright © 2005-2026 The Android Open Source Project"
                 )
             }
         },

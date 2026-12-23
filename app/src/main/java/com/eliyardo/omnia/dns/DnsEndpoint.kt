@@ -50,7 +50,7 @@ data class DnsEndpoint(
         fun parseAuto(rawInput: String): DnsEndpoint? {
             val raw = rawInput.trim()
             if (raw.isEmpty()) return null
-            if (raw.any { it.isWhitespace() || it.code < 0x20 }) return null
+            if (raw.any { it.code !in 0x21..0x7E }) return null
 
             return when {
                 raw.startsWith("https://", ignoreCase = true) -> parse(raw, DnsProtocol.DOH)
@@ -79,7 +79,7 @@ data class DnsEndpoint(
         fun parse(rawInput: String, protocol: DnsProtocol): DnsEndpoint? {
             val raw = rawInput.trim()
             if (raw.isEmpty()) return null
-            if (raw.any { it.isWhitespace() || it.code < 0x20 }) return null
+            if (raw.any { it.code !in 0x21..0x7E }) return null
 
             var working = raw
             // Strip optional matching scheme prefix

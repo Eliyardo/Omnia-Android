@@ -42,5 +42,6 @@ data class ProxyState(
     val socks5Port: Int = AppSettings.DEFAULT_SOCKS5_PORT,
     val httpRunning: Boolean = false,
     val httpPort: Int = AppSettings.DEFAULT_HTTP_PORT,
-    val activeConnections: Int = 0
+    val activeConnections: Int = 0,
+    val error: String? = null
 )

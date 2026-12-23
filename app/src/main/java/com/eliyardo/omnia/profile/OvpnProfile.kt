@@ -14,6 +14,7 @@ data class OvpnProfile(
     val inlineUsername: String? = null,
     val inlinePassword: String? = null,
     val hasCa: Boolean = false,
+    val hasPkcs12: Boolean = false,
     val hasCert: Boolean = false,
     val hasKey: Boolean = false,
     val hasTlsAuth: Boolean = false,
@@ -27,7 +28,7 @@ data class OvpnProfile(
     val isCorrupted: Boolean = false,
     val decryptionError: String? = null
 ) {
-    val isValid: Boolean get() = errors.isEmpty() && hasCa && !isCorrupted
+    val isValid: Boolean get() = errors.isEmpty() && (hasCa || hasPkcs12) && !isCorrupted
     val hasInlineCredentials: Boolean get() = !inlineUsername.isNullOrBlank() && !inlinePassword.isNullOrBlank()
 
     override fun toString(): String {

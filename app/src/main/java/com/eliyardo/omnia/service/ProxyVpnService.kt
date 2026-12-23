@@ -91,7 +91,8 @@ class ProxyVpnService : VpnService() {
     }
 
     private val binder = LocalBinder()
-    private var serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private var stateEventsJob: Job? = null
 
     val tunnelEngine = TunnelEngine()
     private val profileManager by lazy { ProfileManager.getInstance(applicationContext) }
@@ -114,10 +115,23 @@ class ProxyVpnService : VpnService() {
     private val _captivePortalDetected = MutableStateFlow(false)
     val captivePortalDetected: StateFlow<Boolean> = _captivePortalDetected.asStateFlow()
 
+    private val _usingFallbackDns = MutableStateFlow(false)
+    val usingFallbackDns: StateFlow<Boolean> = _usingFallbackDns.asStateFlow()
+
+    private val _activeSessionIsTunFlow = MutableStateFlow(true)
+    val activeSessionIsTunFlow: StateFlow<Boolean> = _activeSessionIsTunFlow.asStateFlow()
+
+    fun isKillSwitchBlockingActive(): Boolean = isKillSwitchBlocking
+
+    private val lifecycle = TunnelLifecycleStateMachine()
     private val vpnInterfaceLock = Any()
     private var vpnInterface: ParcelFileDescriptor? = null
     private var screenReceiver: BroadcastReceiver? = null
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+    private val networkLock = Any()
+    private val availablePhysicalNetworks = LinkedHashMap<Network, NetworkCapabilities>()
+    @Volatile private var activePhysicalNetwork: Network? = null
+    private var handoverJob: Job? = null
 
     private var connectJob: Job? = null
     private var disconnectJob: Job? = null
@@ -150,16 +164,22 @@ class ProxyVpnService : VpnService() {
     @Volatile private var isKillSwitchBlocking: Boolean = false
     @Volatile private var isAlwaysOnSession: Boolean = false
     @Volatile private var activeSessionIsTun: Boolean = true
+    @Volatile private var activeSessionIsRemoteDns: Boolean = true
     @Volatile private var activeTunDnsResolver: TunnelDnsResolver? = null
     @Volatile private var activeTunInterceptEnabled: Boolean = false
     @Volatile private var isInternalReconnect: Boolean = false
     @Volatile private var initialDnsLoaded: Boolean = false
 
-    private var lastProfileId: String? = null
-    private var lastProfileContent: String? = null
-    private var lastUsername: String? = null
-    private var lastPassword: String? = null
-    private var lastPrivateKeyPassword: String? = null
+    private data class ActiveSessionMeta(
+        val profileId: String? = null,
+        val profileContent: String? = null,
+        val username: String? = null,
+        val password: String? = null,
+        val privateKeyPassword: String = ""
+    )
+
+    @Volatile private var sessionMeta = ActiveSessionMeta()
+    @Volatile private var lastAppliedTunDnsIps: Set<String> = emptySet()
 
     inner class LocalBinder : Binder() {
         fun getService(): ProxyVpnService = this@ProxyVpnService
@@ -206,25 +226,27 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun handleConnectIntent(intent: Intent) {
+        val prevDisconnect = disconnectJob
         val connectGen = ++sessionGeneration
         isAlwaysOnSession = false
         prepareForNewConnection()
 
+        val prevMeta = sessionMeta
         val profileIdExtra = intent.getStringExtra(EXTRA_PROFILE_ID)
         val stagedSession = ConnectionSessionHolder.consumeSession(profileIdExtra)
         val reuseInFlightCreds = stagedSession == null &&
             !profileIdExtra.isNullOrBlank() &&
-            profileIdExtra == lastProfileId
+            profileIdExtra == prevMeta.profileId
 
         val profileId = stagedSession?.profileId ?: profileIdExtra
         val username = stagedSession?.username
             ?: @Suppress("DEPRECATION") intent.getStringExtra(EXTRA_USERNAME)
-            ?: if (reuseInFlightCreds) lastUsername else null
+            ?: if (reuseInFlightCreds) prevMeta.username else null
         val password = stagedSession?.password
             ?: @Suppress("DEPRECATION") intent.getStringExtra(EXTRA_PASSWORD)
-            ?: if (reuseInFlightCreds) lastPassword else null
+            ?: if (reuseInFlightCreds) prevMeta.password else null
         val privateKeyPassword = stagedSession?.privateKeyPassword
-            ?: if (reuseInFlightCreds) lastPrivateKeyPassword.orEmpty() else ""
+            ?: if (reuseInFlightCreds) prevMeta.privateKeyPassword else ""
         val challengeResponse = stagedSession?.challengeResponse ?: ""
         val dynamicChallengeCookie = stagedSession?.dynamicChallengeCookie ?: ""
 
@@ -232,22 +254,29 @@ class ProxyVpnService : VpnService() {
         if (profileContent.isNullOrBlank()) {
             @Suppress("DEPRECATION")
             profileContent = intent.getStringExtra(EXTRA_PROFILE_CONTENT)
-                ?: if (reuseInFlightCreds) lastProfileContent else ""
+                ?: if (reuseInFlightCreds) prevMeta.profileContent else ""
         }
 
         recordSessionMeta(profileId, profileContent, username, password, privateKeyPassword)
-        safeStartForeground(createNotification("Connecting..."))
+        if (!safeStartForeground(createNotification("Connecting..."))) {
+            abortConnectWithoutProfile(connectGen, "Unable to start foreground service")
+            return
+        }
         getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID_ATTENTION)
 
         val scope = ensureServiceScope()
         setupCallbacks()
         connectJob?.cancel()
         connectJob = scope.launch {
+            prevDisconnect?.join()
+            if (!isActive || isUserInitiatedDisconnect || sessionGeneration != connectGen) return@launch
             if (profileContent.isNullOrBlank() && !profileId.isNullOrBlank()) {
                 profileContent = withContext(Dispatchers.IO) {
                     profileManager.getProfileContent(profileId)
                 }
-                lastProfileContent = profileContent
+                if (sessionGeneration == connectGen) {
+                    recordSessionMeta(profileId, profileContent, username, password, privateKeyPassword)
+                }
             }
             if (!isActive || isUserInitiatedDisconnect || sessionGeneration != connectGen) return@launch
             if (profileContent.isNullOrBlank()) {
@@ -256,6 +285,7 @@ class ProxyVpnService : VpnService() {
             }
             applyDnsSettings()
             val snapshot = ConnectionSettingsSnapshot.load(settings)
+            if (!isActive || isUserInitiatedDisconnect || sessionGeneration != connectGen) return@launch
             cacheSnapshot(snapshot)
             launchTunnelConnection(
                 gen = connectGen,
@@ -276,6 +306,7 @@ class ProxyVpnService : VpnService() {
      * closed with a clear attention notification if interactive auth/MFA/profile setup is missing.
      */
     private fun handleAlwaysOnStart() {
+        val prevDisconnect = disconnectJob
         val prevState = tunnelEngine.state.value
         val hadActiveSession = prevState is TunnelState.Connected ||
             prevState is TunnelState.Connecting ||
@@ -285,21 +316,36 @@ class ProxyVpnService : VpnService() {
         setupCallbacks()
         connectJob?.cancel()
         connectJob = scope.launch {
+            prevDisconnect?.join()
+            if (!isActive || sessionGeneration != connectGen) return@launch
             val active = withContext(Dispatchers.IO) {
                 profileManager.awaitLoaded()
                 profileManager.activeProfile.value
             }
             if (!isActive || sessionGeneration != connectGen) return@launch
 
-            val savedCreds = active?.let { p ->
-                withContext(Dispatchers.IO) { credentialStore.load(p.id) }
+            val credsRes = active?.let { p ->
+                withContext(Dispatchers.IO) { credentialStore.loadWithResult(p.id) }
             }
             if (!isActive || sessionGeneration != connectGen) return@launch
+            if (credsRes is CredentialStore.LoadResult.DecryptError) {
+                getSystemService(NotificationManager::class.java)?.notify(
+                    NOTIFICATION_ID_ATTENTION,
+                    VpnNotificationHelper.createAttentionNotification(
+                        this@ProxyVpnService,
+                        "Always-on VPN needs attention",
+                        "Saved credentials could not be decrypted. Open Omnia to sign in again."
+                    )
+                )
+                stopForegroundSafely(connectGen)
+                return@launch
+            }
+            val savedCreds = (credsRes as? CredentialStore.LoadResult.Found)?.credentials
 
             when (val decision = AlwaysOnPolicy.resolve(active, savedCreds)) {
                 is AlwaysOnPolicy.Decision.NeedsAttention -> {
                     // Keep an already-active matching interactive session alive instead of dropping foreground
-                    if (hadActiveSession && !isUserInitiatedDisconnect && active != null && active.id == lastProfileId) {
+                    if (hadActiveSession && !isUserInitiatedDisconnect && active != null && active.id == sessionMeta.profileId) {
                         TunnelLogBuffer.log(
                             TunnelLogBuffer.LEVEL_INFO,
                             "AlwaysOn",
@@ -388,6 +434,14 @@ class ProxyVpnService : VpnService() {
             )
         }
 
+        if (snapshot.upstreamProxyEnabled && snapshot.upstreamProxyPasswordDecryptError) {
+            val msg = "Upstream proxy password could not be decrypted with Android Keystore; aborting connect."
+            Log.e(TAG, msg)
+            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_ERROR, "Proxy", msg)
+            abortConnectWithoutProfile(gen, msg)
+            return
+        }
+
         if (!snapshot.isTunMode) {
             closeVpnInterfaceQuietly()
         } else {
@@ -400,6 +454,7 @@ class ProxyVpnService : VpnService() {
         val shouldInterceptTunDns = snapshot.isTunMode && activeDnsCfg != null
         val previousTun = activeTunDnsResolver
         activeTunInterceptEnabled = shouldInterceptTunDns
+        lastAppliedTunDnsIps = collectCustomDnsIpLiterals(activeDnsCfg)
         cachedServerPushedDns = emptyList()
         activeTunDnsResolver = if (shouldInterceptTunDns) {
             TunnelDnsResolver(activeDnsCfg!!, DirectInTunnelTransport())
@@ -411,8 +466,13 @@ class ProxyVpnService : VpnService() {
         val keepVpnAliveDuringSwap = snapshot.isTunMode && hasVpnInterface() && !isUserInitiatedDisconnect
         if (keepVpnAliveDuringSwap) {
             isInternalReconnect = true
+            lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetInternalReconnect(true))
         }
+        lifecycle.reduce(TunnelLifecycleStateMachine.Event.StartSession(snapshot.isTunMode))
+        lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetBlockTrafficOnDrop(snapshot.blockTrafficOnDrop))
+        lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetVpnInterfacePresent(hasVpnInterface()))
         val started = withContext(Dispatchers.IO) {
+            if (isUserInitiatedDisconnect || sessionGeneration != gen) return@withContext false
             tunnelEngine.connect(
                 profileContent = profileContent,
                 username = username,
@@ -438,16 +498,16 @@ class ProxyVpnService : VpnService() {
         }
         if (keepVpnAliveDuringSwap && !started) {
             isInternalReconnect = false
+            lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetInternalReconnect(false))
         }
     }
 
     private fun prepareForNewConnection() {
-        disconnectJob?.cancel()
-        disconnectJob = null
         reconnectJob?.cancel()
         reconnectJob = null
         isUserInitiatedDisconnect = false
         isKillSwitchBlocking = false
+        _usingFallbackDns.value = false
     }
 
     private fun recordSessionMeta(
@@ -457,26 +517,30 @@ class ProxyVpnService : VpnService() {
         password: String?,
         privateKeyPassword: String
     ) {
-        lastProfileId = profileId
-        lastProfileContent = profileContent
-        lastUsername = username
-        lastPassword = password
-        lastPrivateKeyPassword = privateKeyPassword
+        sessionMeta = ActiveSessionMeta(profileId, profileContent, username, password, privateKeyPassword)
     }
 
     private fun cacheSnapshot(snapshot: ConnectionSettingsSnapshot) {
         activeSessionIsTun = snapshot.isTunMode
+        _activeSessionIsTunFlow.value = snapshot.isTunMode
+        activeSessionIsRemoteDns = snapshot.isRemoteDns
         cachedTunnelMode = if (snapshot.isTunMode) AppSettings.TUNNEL_MODE_TUN else AppSettings.TUNNEL_MODE_PROXY
         cachedIpv6Enabled = snapshot.ipv6Enabled
         cachedBypassLanTun = snapshot.bypassLanTun
+        cachedBlockTrafficOnDrop = snapshot.blockTrafficOnDrop
+        cachedSplitTunnelEnabled = snapshot.splitTunnelEnabled
+        cachedSplitTunnelMode = snapshot.splitTunnelMode
+        cachedSplitTunnelApps = snapshot.splitTunnelApps
+        cachedBatterySaver = snapshot.batterySaver
+        cachedCaptivePortalDetection = snapshot.captivePortalDetection
         cachedSeamlessTunnel = snapshot.seamlessTunnel
     }
 
-    private suspend fun abortConnectWithoutProfile(gen: Long, message: String) {
+    private fun abortConnectWithoutProfile(gen: Long, message: String) {
         Log.w(TAG, "$message; stopping foreground service")
         TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_ERROR, "Service", message)
         isInternalReconnect = false
-        stopForegroundSafely(gen)
+        ensureServiceScope().launch { stopForegroundSafely(gen) }
     }
 
     private suspend fun stopForegroundSafely(gen: Long) {
@@ -495,9 +559,9 @@ class ProxyVpnService : VpnService() {
 
     private fun ensureServiceScope(): CoroutineScope {
         if (serviceScope.coroutineContext[Job]?.isActive != true) {
-            serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+            serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
             setupServiceListeners()
-        } else if (listenersJob?.isActive != true) {
+        } else if (listenersJob?.isActive != true || stateEventsJob?.isActive != true) {
             setupServiceListeners()
         }
         return serviceScope
@@ -521,6 +585,10 @@ class ProxyVpnService : VpnService() {
             cachedServerPushedDns = list
             activeTunDnsResolver?.updateServerPushedDns(list)
             proxyManager.updateServerPushedDns(list)
+            val customActive = cachedDnsProvider == AppSettings.DNS_PROVIDER_CUSTOM && buildActiveCustomDnsConfig() != null
+            if (!activeSessionIsTun) {
+                _usingFallbackDns.value = activeSessionIsRemoteDns && list.isEmpty() && !customActive
+            }
             if (list.isNotEmpty()) {
                 TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "DNS", "Server pushed DNS: ${list.joinToString(", ")}")
             }
@@ -542,7 +610,9 @@ class ProxyVpnService : VpnService() {
         if (!ok) {
             try {
                 val cm = getSystemService(ConnectivityManager::class.java)
-                val activeNet = cm.activeNetwork
+                val activeNet = cm.activeNetwork?.takeIf { net ->
+                    cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false
+                } ?: activePhysicalNetwork
                 if (activeNet != null) {
                     val caps = cm.getNetworkCapabilities(activeNet)
                     if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
@@ -568,15 +638,53 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun setupServiceListeners() {
+        stateEventsJob?.cancel()
+        // Dedicated eager collector on Main.immediate ensures Error -> Disconnected events are never missed
+        stateEventsJob = serviceScope.launch(Dispatchers.Main.immediate) {
+            tunnelEngine.stateEvents.collect { ev ->
+                val actions = lifecycle.reduce(
+                    TunnelLifecycleStateMachine.Event.NativeStateChanged(
+                        code = ev.code,
+                        eventName = ev.eventName,
+                        message = ev.message,
+                        hasPendingAuthChallenge = tunnelEngine.authChallenge.value != null
+                    )
+                )
+                val snap = lifecycle.snapshot
+                isInternalReconnect = snap.isInternalReconnect
+                isKillSwitchBlocking = snap.isKillSwitchBlocking
+                executeLifecycleActions(actions)
+            }
+        }
         listenersJob?.cancel()
         listenersJob = serviceScope.launch {
             launch { settings.tunnelMode.collect { cachedTunnelMode = it } }
             launch { settings.ipv6Enabled.collect { cachedIpv6Enabled = it } }
             launch { settings.bypassLanTun.collect { cachedBypassLanTun = it } }
-            launch { settings.blockTrafficOnDrop.collect { cachedBlockTrafficOnDrop = it } }
+            launch { settings.blockTrafficOnDrop.collect {
+                cachedBlockTrafficOnDrop = it
+                lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetBlockTrafficOnDrop(it))
+            } }
             launch { settings.splitTunnelEnabled.collect { cachedSplitTunnelEnabled = it } }
             launch { settings.splitTunnelMode.collect { cachedSplitTunnelMode = it } }
             launch { settings.splitTunnelApps.collect { cachedSplitTunnelApps = it } }
+            launch {
+                combine(
+                    settings.splitTunnelEnabled,
+                    settings.splitTunnelMode,
+                    settings.splitTunnelApps
+                ) { enabled, mode, apps -> Triple(enabled, mode, apps) }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .collect {
+                        val st = tunnelEngine.state.value
+                        if (activeSessionIsTun && !isUserInitiatedDisconnect &&
+                            (st is TunnelState.Connected || st is TunnelState.Connecting || st is TunnelState.Reconnecting)
+                        ) {
+                            scheduleTunDnsModeReconnect("Split-tunnel settings changed; reconnecting tunnel to rebuild routes")
+                        }
+                    }
+            }
             launch { settings.seamlessTunnel.collect { cachedSeamlessTunnel = it } }
             launch { settings.logLevel.collect { TunnelLogBuffer.minLevel = it } }
             launch {
@@ -614,35 +722,6 @@ class ProxyVpnService : VpnService() {
                 tunnelEngine.stats.collect { stats ->
                     if (tunnelEngine.state.value is TunnelState.Connected) {
                         updateNotification(tunnelEngine.state.value, stats)
-                    }
-                }
-            }
-            launch {
-                tunnelEngine.state.collect { state ->
-                    updateNotification(state, tunnelEngine.stats.value)
-                    when (state) {
-                        is TunnelState.Connected -> {
-                            isInternalReconnect = false
-                            isKillSwitchBlocking = false
-                            reconnectAttempts = 0
-                            if (!activeSessionIsTun) {
-                                proxyManager.start()
-                            } else {
-                                proxyManager.stopAsync()
-                            }
-                        }
-                        is TunnelState.Disconnected -> {
-                            if (reconnectJob?.isActive != true && !isKillSwitchBlocking) {
-                                reconnectAttempts = 0
-                            }
-                            proxyManager.stopAsync()
-                        }
-                        is TunnelState.Error -> {
-                            isInternalReconnect = false
-                            proxyManager.stopAsync()
-                            handleError(state)
-                        }
-                        else -> {}
                     }
                 }
             }
@@ -711,6 +790,10 @@ class ProxyVpnService : VpnService() {
                 builder.addAddress(plan.ipv6Address, plan.ipv6Prefix)
             } catch (e: Exception) {
                 Log.w(TAG, "Could not configure IPv6 address on VpnService.Builder", e)
+                if (plan.isIpv6Blackhole) {
+                    Log.e(TAG, "Aborting TUN establish: mandatory IPv6 blackhole address failed")
+                    return -1
+                }
             }
 
             for (route in plan.routes) {
@@ -718,6 +801,12 @@ class ProxyVpnService : VpnService() {
                     builder.addRoute(route.address, route.prefix)
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed adding route ${route.address}/${route.prefix}", e)
+                    if ((plan.isIpv6Blackhole && route.address == "::" && route.prefix == 0) ||
+                        (route.address == "0.0.0.0" && route.prefix == 0)
+                    ) {
+                        Log.e(TAG, "Aborting TUN establish: mandatory route ${route.address}/${route.prefix} failed")
+                        return -1
+                    }
                 }
             }
 
@@ -732,21 +821,38 @@ class ProxyVpnService : VpnService() {
                 }
             }
 
+            var addedDnsCount = 0
             for (dnsIp in plan.dnsServers) {
                 try {
                     builder.addDnsServer(dnsIp)
+                    addedDnsCount++
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed adding DNS server $dnsIp", e)
                 }
             }
+            if (addedDnsCount == 0) {
+                Log.e(TAG, "Aborting TUN establish: no DNS server could be added to VpnService.Builder")
+                return -1
+            }
+            _usingFallbackDns.value = plan.usedFallbackDns
             if (plan.usedFallbackDns) {
-                Log.w(TAG, "No valid custom or pushed DNS servers; enforcing ${VpnRoutePolicy.FALLBACK_DNS_IP}/32 fallback route to prevent DNS leak")
+                val msg = "No valid custom or pushed DNS servers; enforcing ${VpnRoutePolicy.FALLBACK_DNS_IP}/32 fallback route"
+                Log.w(TAG, msg)
+                TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_WARN, "DNS", msg)
             }
 
+            var addedAllowedCount = 0
             for (pkg in plan.allowedPackages) {
-                try { builder.addAllowedApplication(pkg) } catch (e: Exception) {
+                try {
+                    builder.addAllowedApplication(pkg)
+                    addedAllowedCount++
+                } catch (e: Exception) {
                     Log.w(TAG, "Could not add allowed app $pkg", e)
                 }
+            }
+            if (plan.allowedPackages.isNotEmpty() && addedAllowedCount == 0) {
+                Log.e(TAG, "Aborting TUN establish: none of the allowlisted apps could be added (refusing to route all apps)")
+                return -1
             }
             for (pkg in plan.disallowedPackages) {
                 try { builder.addDisallowedApplication(pkg) } catch (e: Exception) {
@@ -769,6 +875,8 @@ class ProxyVpnService : VpnService() {
                 oldInterface = vpnInterface
                 vpnInterface = pfd
             }
+            lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetVpnInterfacePresent(true))
+            lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetInternalReconnect(false))
             isInternalReconnect = false
             try { oldInterface?.close() } catch (_: Exception) {}
             val fd = dupPfd.detachFd()
@@ -789,15 +897,25 @@ class ProxyVpnService : VpnService() {
         bootstrapRaw = cachedCustomDnsBootstrap
     )
 
+    private fun collectCustomDnsIpLiterals(cfg: DnsConfig?): Set<String> = buildSet {
+        if (cfg != null) {
+            if (cfg.primary.isIpLiteral) add(cfg.primary.host)
+            cfg.secondary?.takeIf { it.isIpLiteral }?.let { add(it.host) }
+            cfg.bootstrapEndpoint?.takeIf { it.isIpLiteral }?.let { add(it.host) }
+        }
+    }
+
     private suspend fun applyDnsSettings() {
         try {
-            val dnsMode = settings.dnsMode.first()
-            val provider = settings.dnsProvider.first()
-            val protocolId = settings.customDnsProtocol.first()
-            val prim = settings.customDnsPrimary.first()
-            val sec = settings.customDnsSecondary.first()
-            val bootProtoId = settings.customDnsBootstrapProtocol.first()
-            val bootRaw = settings.customDnsBootstrap.first()
+            // Single atomic snapshot prevents torn DNS mode/provider/endpoint reads
+            val prefs = settings.readSnapshotPreferences()
+            val dnsMode = prefs[AppSettings.DNS_MODE] ?: AppSettings.DNS_MODE_REMOTE
+            val provider = prefs[AppSettings.DNS_PROVIDER] ?: AppSettings.DNS_PROVIDER_SERVER
+            val protocolId = prefs[AppSettings.CUSTOM_DNS_PROTOCOL] ?: DnsProtocol.UDP.id
+            val prim = prefs[AppSettings.CUSTOM_DNS_PRIMARY].orEmpty()
+            val sec = prefs[AppSettings.CUSTOM_DNS_SECONDARY].orEmpty()
+            val bootProtoId = prefs[AppSettings.CUSTOM_DNS_BOOTSTRAP_PROTOCOL] ?: DnsProtocol.UDP.id
+            val bootRaw = prefs[AppSettings.CUSTOM_DNS_BOOTSTRAP].orEmpty()
 
             cachedDnsProvider = provider
             cachedCustomDnsProtocol = protocolId
@@ -806,11 +924,19 @@ class ProxyVpnService : VpnService() {
             cachedCustomDnsBootstrapProtocol = bootProtoId
             cachedCustomDnsBootstrap = bootRaw
 
+            val isTunConnectedOrConnecting = activeSessionIsTun &&
+                !isKillSwitchBlocking &&
+                (tunnelEngine.state.value is TunnelState.Connected ||
+                    tunnelEngine.state.value is TunnelState.Connecting ||
+                    tunnelEngine.state.value is TunnelState.Reconnecting)
+
             if (dnsMode != AppSettings.DNS_MODE_REMOTE) {
                 initialDnsLoaded = true
+                activeSessionIsRemoteDns = false
+                _usingFallbackDns.value = false
                 proxyManager.updateDns(remoteDns = false, dnsConfig = null)
                 tunnelEngine.setCustomDns(null, null)
-                if (activeSessionIsTun && activeTunInterceptEnabled) {
+                if (isTunConnectedOrConnecting && activeTunInterceptEnabled) {
                     scheduleTunDnsModeReconnect()
                 } else {
                     activeTunDnsResolver?.cancel()
@@ -819,16 +945,15 @@ class ProxyVpnService : VpnService() {
                 return
             }
 
+            activeSessionIsRemoteDns = true
             val dnsConfig = AppSettings.resolveCustomDnsConfig(provider, protocolId, prim, sec, bootProtoId, bootRaw)
             val wasInitial = !initialDnsLoaded
             initialDnsLoaded = true
 
-            val isTunConnectedOrConnecting = activeSessionIsTun &&
-                (tunnelEngine.state.value is TunnelState.Connected ||
-                    tunnelEngine.state.value is TunnelState.Connecting ||
-                    tunnelEngine.state.value is TunnelState.Reconnecting)
-
             if (dnsConfig == null) {
+                if (!activeSessionIsTun) {
+                    _usingFallbackDns.value = cachedServerPushedDns.isEmpty()
+                }
                 proxyManager.updateDns(remoteDns = true, dnsConfig = null)
                 tunnelEngine.setCustomDns(null, null)
                 if (!wasInitial && isTunConnectedOrConnecting && activeTunInterceptEnabled) {
@@ -840,10 +965,14 @@ class ProxyVpnService : VpnService() {
                 return
             }
 
+            _usingFallbackDns.value = false
             proxyManager.updateDns(remoteDns = true, dnsConfig = dnsConfig)
-            if (!wasInitial && isTunConnectedOrConnecting && !activeTunInterceptEnabled) {
-                scheduleTunDnsModeReconnect()
+            val newUpstreamIps = collectCustomDnsIpLiterals(dnsConfig)
+            val ipsChanged = newUpstreamIps != lastAppliedTunDnsIps
+            if (!wasInitial && isTunConnectedOrConnecting && (!activeTunInterceptEnabled || ipsChanged)) {
+                scheduleTunDnsModeReconnect("Custom DNS upstream IPs changed; reconnecting tunnel to rebuild /32 routes")
             } else {
+                lastAppliedTunDnsIps = newUpstreamIps
                 val previousTun = activeTunDnsResolver
                 activeTunDnsResolver = TunnelDnsResolver(dnsConfig, DirectInTunnelTransport()).also {
                     it.updateServerPushedDns(cachedServerPushedDns)
@@ -854,7 +983,7 @@ class ProxyVpnService : VpnService() {
             if (dnsConfig.protocol == DnsProtocol.UDP && dnsConfig.primary.port == 53) {
                 val secIp = dnsConfig.secondary
                     ?.takeIf { it.protocol == DnsProtocol.UDP && it.port == 53 }
-                    ?.host ?: dnsConfig.primary.host
+                    ?.host ?: ""
                 tunnelEngine.setCustomDns(dnsConfig.primary.host, secIp)
             } else {
                 tunnelEngine.setCustomDns(null, null)
@@ -864,11 +993,15 @@ class ProxyVpnService : VpnService() {
         }
     }
 
-    private fun scheduleTunDnsModeReconnect() {
-        val targetContent = lastProfileContent ?: return
-        if (isUserInitiatedDisconnect) return
+    private fun scheduleTunDnsModeReconnect(
+        reason: String = "TUN DNS interception mode changed; reconnecting tunnel to re-establish tun0"
+    ) {
+        val meta = sessionMeta
+        val targetContent = meta.profileContent ?: return
+        if (isUserInitiatedDisconnect || isKillSwitchBlocking) return
         val gen = sessionGeneration
-        Log.i(TAG, "TUN DNS interception mode changed; reconnecting tunnel to re-establish tun0")
+        Log.i(TAG, reason)
+        TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "Service", reason)
         reconnectJob?.cancel()
         reconnectJob = serviceScope.launch {
             delay(150)
@@ -879,9 +1012,9 @@ class ProxyVpnService : VpnService() {
             launchTunnelConnection(
                 gen = gen,
                 profileContent = targetContent,
-                username = lastUsername,
-                password = lastPassword,
-                privateKeyPassword = lastPrivateKeyPassword.orEmpty(),
+                username = meta.username,
+                password = meta.password,
+                privateKeyPassword = meta.privateKeyPassword,
                 challengeResponse = "",
                 dynamicChallengeCookie = "",
                 snapshot = snapshot
@@ -892,6 +1025,9 @@ class ProxyVpnService : VpnService() {
     private fun handleError(error: TunnelState.Error) {
         if (!error.isRecoverable) {
             Log.w(TAG, "Unrecoverable tunnel error: ${error.message}")
+            if (!isKillSwitchBlocking) {
+                recordSessionMeta(null, null, null, null, "")
+            }
             return
         }
         if (isUserInitiatedDisconnect) return
@@ -900,7 +1036,8 @@ class ProxyVpnService : VpnService() {
         reconnectJob = serviceScope.launch {
             val autoReconnect = settings.autoReconnect.first()
             if (!isActive || isUserInitiatedDisconnect || sessionGeneration != errorGen) return@launch
-            val targetContent = lastProfileContent ?: lastProfileId?.let {
+            val meta = sessionMeta
+            val targetContent = meta.profileContent ?: meta.profileId?.let {
                 withContext(Dispatchers.IO) { profileManager.getProfileContent(it) }
             }
             if (!isActive || isUserInitiatedDisconnect || sessionGeneration != errorGen) return@launch
@@ -926,9 +1063,9 @@ class ProxyVpnService : VpnService() {
                 launchTunnelConnection(
                     gen = errorGen,
                     profileContent = targetContent,
-                    username = lastUsername,
-                    password = lastPassword,
-                    privateKeyPassword = lastPrivateKeyPassword.orEmpty(),
+                    username = meta.username,
+                    password = meta.password,
+                    privateKeyPassword = meta.privateKeyPassword,
                     challengeResponse = "",
                     dynamicChallengeCookie = "",
                     snapshot = snapshot
@@ -939,29 +1076,36 @@ class ProxyVpnService : VpnService() {
 
     fun disconnect() {
         val disconnectGen = ++sessionGeneration
+        lifecycle.reduce(TunnelLifecycleStateMachine.Event.UserDisconnect)
         isUserInitiatedDisconnect = true
         isInternalReconnect = false
         isKillSwitchBlocking = false
         isAlwaysOnSession = false
+        _usingFallbackDns.value = false
+        handoverJob?.cancel()
+        handoverJob = null
         connectJob?.cancel()
         connectJob = null
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectAttempts = 0
         val scope = ensureServiceScope()
-        disconnectJob?.cancel()
+        val prevDisconnect = disconnectJob
         disconnectJob = scope.launch(Dispatchers.IO) {
             try {
+                prevDisconnect?.join()
                 if (sessionGeneration != disconnectGen) return@launch
                 recordSessionMeta(null, null, null, null, "")
-                lastPrivateKeyPassword = null
+                lastAppliedTunDnsIps = emptySet()
                 _captivePortalDetected.value = false
                 ConnectionSessionHolder.clear()
                 proxyManager.stopSuspend()
+                if (sessionGeneration != disconnectGen) return@launch
                 activeTunDnsResolver?.cancel()
                 activeTunDnsResolver = null
                 activeTunInterceptEnabled = false
                 cachedServerPushedDns = emptyList()
+                if (sessionGeneration != disconnectGen) return@launch
                 tunnelEngine.disconnect()
                 if (sessionGeneration == disconnectGen) {
                     closeVpnInterfaceQuietly()
@@ -982,7 +1126,37 @@ class ProxyVpnService : VpnService() {
             vpnInterface = null
             prev
         }
+        lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetVpnInterfacePresent(false))
         try { toClose?.close() } catch (_: Exception) {}
+    }
+
+    private fun executeLifecycleActions(actions: List<TunnelLifecycleStateMachine.Action>) {
+        val nm = getSystemService(NotificationManager::class.java)
+        for (action in actions) {
+            when (action) {
+                is TunnelLifecycleStateMachine.Action.StartProxies -> proxyManager.start()
+                is TunnelLifecycleStateMachine.Action.StopProxies -> proxyManager.stopAsync()
+                is TunnelLifecycleStateMachine.Action.CloseVpnInterface -> closeVpnInterfaceQuietly()
+                is TunnelLifecycleStateMachine.Action.ResetReconnectAttempts -> reconnectAttempts = 0
+                is TunnelLifecycleStateMachine.Action.ScheduleReconnect -> {
+                    handleError(TunnelState.Error(action.message, isRecoverable = true))
+                }
+                is TunnelLifecycleStateMachine.Action.ShowNotification -> {
+                    if (action.status == "Connecting to OpenVPN..." || action.status == "Reconnecting...") {
+                        safeStartForeground(createNotification(action.status, action.subText))
+                    } else {
+                        nm?.notify(NOTIFICATION_ID, createNotification(action.status, action.subText))
+                    }
+                }
+                is TunnelLifecycleStateMachine.Action.ClearNotificationAndStopForeground -> {
+                    // Never let an older session's trailing DISCONNECTED clear an incoming connect's notification
+                    if (connectJob?.isActive != true) {
+                        nm?.cancel(NOTIFICATION_ID)
+                        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
     }
 
     private fun registerScreenReceiver() {
@@ -1024,67 +1198,166 @@ class ProxyVpnService : VpnService() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                try { setUnderlyingNetworks(arrayOf(network)) } catch (e: Exception) {
-                    Log.w(TAG, "Failed to set underlying network", e)
+                try {
+                    val caps = cm.getNetworkCapabilities(network) ?: return
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                    updatePhysicalNetworks(network, caps, removed = false)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to handle available physical network", e)
                 }
             }
 
             override fun onLost(network: Network) {
-                if (_captivePortalDetected.value) {
-                    _captivePortalDetected.value = false
-                    updateNotification(tunnelEngine.state.value, tunnelEngine.stats.value)
-                }
-                try { setUnderlyingNetworks(null) } catch (e: Exception) {
-                    Log.w(TAG, "Failed to clear underlying network", e)
+                try {
+                    updatePhysicalNetworks(network, caps = null, removed = true)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to handle lost physical network", e)
                 }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 try {
-                    if (!networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        setUnderlyingNetworks(arrayOf(network))
-                        val isCaptive = cachedCaptivePortalDetection &&
-                            networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
-                        val prev = _captivePortalDetected.value
-                        _captivePortalDetected.value = isCaptive
-                        if (isCaptive && !prev) {
-                            TunnelLogBuffer.log(
-                                TunnelLogBuffer.LEVEL_WARN,
-                                "Network",
-                                "Captive portal detected on underlying Wi-Fi/network — sign in required"
-                            )
-                            getSystemService(NotificationManager::class.java)?.notify(
-                                NOTIFICATION_ID,
-                                createNotification("Captive Portal Detected", "Sign in to Wi-Fi or tap Disconnect")
-                            )
-                        } else if (!isCaptive && prev) {
-                            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "Network", "Captive portal cleared on underlying network")
-                            updateNotification(tunnelEngine.state.value, tunnelEngine.stats.value)
-                        }
-                    }
+                    if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                    updatePhysicalNetworks(network, networkCapabilities, removed = false)
                 } catch (_: Exception) {}
             }
         }
         connectivityCallback = callback
+        // Request ONLY physical internet networks so the VPN never assigns itself as its own underlying network
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
         try {
-            cm.registerDefaultNetworkCallback(callback)
-        } catch (e: Exception) {
-            Log.w(TAG, "registerDefaultNetworkCallback failed, falling back to general request", e)
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
             cm.registerNetworkCallback(request, callback)
+        } catch (e: Exception) {
+            Log.w(TAG, "registerNetworkCallback with NOT_VPN failed", e)
+        }
+    }
+
+    private fun updatePhysicalNetworks(network: Network, caps: NetworkCapabilities?, removed: Boolean) {
+        val previous: Network?
+        val selected: Network?
+        val selectedCaps: NetworkCapabilities?
+        synchronized(networkLock) {
+            previous = activePhysicalNetwork
+            if (removed || caps == null) {
+                availablePhysicalNetworks.remove(network)
+            } else {
+                availablePhysicalNetworks[network] = caps
+            }
+            var bestNet: Network? = null
+            var bestScore = Int.MIN_VALUE
+            var bestCaps: NetworkCapabilities? = null
+            for ((net, netCaps) in availablePhysicalNetworks) {
+                val score = PhysicalNetworkSelector.score(
+                    PhysicalNetworkSelector.Info(
+                        hasEthernet = netCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                        hasWifi = netCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                        hasCellular = netCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                        isValidated = netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                        isNotMetered = netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    )
+                )
+                if (score > bestScore) {
+                    bestScore = score
+                    bestNet = net
+                    bestCaps = netCaps
+                }
+            }
+            selected = bestNet
+            selectedCaps = bestCaps
+            activePhysicalNetwork = selected
+        }
+
+        if (selected != previous) {
+            try {
+                setUnderlyingNetworks(selected?.let { arrayOf(it) } ?: emptyArray())
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to update underlying network", e)
+            }
+            // Trigger seamless core reconnect only when the selected primary physical network switches
+            if (previous != null && selected != null &&
+                !isUserInitiatedDisconnect &&
+                tunnelEngine.state.value is TunnelState.Connected
+            ) {
+                val handoverGen = sessionGeneration
+                handoverJob?.cancel()
+                handoverJob = ensureServiceScope().launch {
+                    delay(300)
+                    if (!isActive || isUserInitiatedDisconnect || sessionGeneration != handoverGen) return@launch
+                    if (tunnelEngine.state.value is TunnelState.Connected) {
+                        TunnelLogBuffer.log(
+                            TunnelLogBuffer.LEVEL_INFO,
+                            "Network",
+                            "Primary physical network changed; requesting tunnel reconnect"
+                        )
+                        withContext(Dispatchers.IO) { tunnelEngine.reconnectCore() }
+                    }
+                }
+            }
+        }
+
+        val isCaptive = cachedCaptivePortalDetection &&
+            selectedCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
+        val prevCaptive = _captivePortalDetected.value
+        _captivePortalDetected.value = isCaptive
+        val curState = tunnelEngine.state.value
+        val isActiveSession = curState is TunnelState.Connected ||
+            curState is TunnelState.Connecting ||
+            curState is TunnelState.Reconnecting
+        if (isCaptive && !prevCaptive) {
+            TunnelLogBuffer.log(
+                TunnelLogBuffer.LEVEL_WARN,
+                "Network",
+                "Captive portal detected on underlying Wi-Fi/network — sign in required"
+            )
+            if (isActiveSession) {
+                getSystemService(NotificationManager::class.java)?.notify(
+                    NOTIFICATION_ID,
+                    createNotification("Captive Portal Detected", "Sign in to Wi-Fi or tap Disconnect")
+                )
+            }
+        } else if (!isCaptive && prevCaptive) {
+            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "Network", "Captive portal cleared on underlying network")
+            if (isActiveSession) {
+                updateNotification(curState, tunnelEngine.stats.value)
+            } else {
+                getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+            }
+        }
+    }
+
+    internal object PhysicalNetworkSelector {
+        data class Info(
+            val hasEthernet: Boolean,
+            val hasWifi: Boolean,
+            val hasCellular: Boolean,
+            val isValidated: Boolean,
+            val isNotMetered: Boolean
+        )
+
+        fun score(info: Info): Int {
+            var score = 0
+            if (info.isValidated) score += 100
+            if (info.isNotMetered) score += 20
+            score += when {
+                info.hasEthernet -> 30
+                info.hasWifi -> 25
+                info.hasCellular -> 10
+                else -> 0
+            }
+            return score
         }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "Foreground service timeout received (startId=$startId, fgsType=$fgsType). Stopping cleanly.")
-        disconnect()
-        stopSelf()
+        disconnect() // stopForegroundSafely() calls stopSelf() once async teardown completes
     }
 
-    private fun safeStartForeground(notification: Notification) {
-        try {
+    private fun safeStartForeground(notification: Notification): Boolean {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1092,10 +1365,15 @@ class ProxyVpnService : VpnService() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start foreground with SPECIAL_USE, attempting fallback", e)
-            try { startForeground(NOTIFICATION_ID, notification) } catch (e2: Exception) {
+            try {
+                startForeground(NOTIFICATION_ID, notification)
+                true
+            } catch (e2: Exception) {
                 Log.e(TAG, "Fatal error starting foreground service", e2)
+                false
             }
         }
     }
@@ -1108,37 +1386,13 @@ class ProxyVpnService : VpnService() {
     private fun updateNotification(state: TunnelState, stats: TunnelEngine.TrafficStats = tunnelEngine.stats.value) {
         try {
             val nm = getSystemService(NotificationManager::class.java)
-            if (state is TunnelState.Disconnected) {
-                if (isInternalReconnect && !isUserInitiatedDisconnect && tunnelEngine.authChallenge.value == null) {
-                    return
-                }
-                isInternalReconnect = false
-                if (isKillSwitchBlocking && !isUserInitiatedDisconnect) {
-                    nm?.notify(
-                        NOTIFICATION_ID,
-                        createNotification("VPN Lost — Traffic Blocked", "Kill-switch active. Tap Disconnect to restore network.")
-                    )
-                    return
-                }
-                closeVpnInterfaceQuietly()
-                nm?.cancel(NOTIFICATION_ID)
-                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-                return
-            } else if (state is TunnelState.Error) {
-                if (activeSessionIsTun && cachedBlockTrafficOnDrop &&
-                    hasVpnInterface() && !isUserInitiatedDisconnect
-                ) {
-                    isKillSwitchBlocking = true
-                } else {
-                    isKillSwitchBlocking = false
-                    closeVpnInterfaceQuietly()
-                }
-                val title = if (isKillSwitchBlocking) "VPN Lost — Traffic Blocked" else "Connection Error"
-                val sub = if (isKillSwitchBlocking) "Kill-switch active. Tap Disconnect to restore network." else state.message
-                nm?.notify(NOTIFICATION_ID, createNotification(title, sub))
+            if (isKillSwitchBlocking && !isUserInitiatedDisconnect) {
+                nm?.notify(
+                    NOTIFICATION_ID,
+                    createNotification("VPN Lost — Traffic Blocked", "Kill-switch active. Tap Disconnect to restore network.")
+                )
                 return
             }
-
             val (status, subText) = when (state) {
                 is TunnelState.Connecting -> Pair("Connecting to OpenVPN...", null)
                 is TunnelState.Paused -> Pair("Paused (Battery Saver)", "Wake screen to resume or tap Disconnect.")
@@ -1147,13 +1401,14 @@ class ProxyVpnService : VpnService() {
                         Pair("Captive Portal Detected", "Sign in to Wi-Fi or tap Disconnect")
                     } else {
                         val modeLabel = if (!activeSessionIsTun) "Proxy Mode" else "System-Wide VPN"
+                        val dnsNote = if (_usingFallbackDns.value) " · Fallback DNS" else ""
                         Pair(
                             "↓ ${formatSpeed(stats.bytesInPerSec)}  ↑ ${formatSpeed(stats.bytesOutPerSec)}",
-                            "$modeLabel · ↓ ${formatBytes(stats.bytesIn)}  ↑ ${formatBytes(stats.bytesOut)}"
+                            "$modeLabel$dnsNote · ↓ ${formatBytes(stats.bytesIn)}  ↑ ${formatBytes(stats.bytesOut)}"
                         )
                     }
                 }
-                is TunnelState.Reconnecting -> Pair("Reconnecting (attempt ${state.attempt})...", null)
+                is TunnelState.Reconnecting -> Pair("Reconnecting...", state.reason.ifBlank { null })
                 else -> return
             }
             nm?.notify(NOTIFICATION_ID, createNotification(status, subText))
@@ -1187,19 +1442,36 @@ class ProxyVpnService : VpnService() {
         connectJob?.cancel(); connectJob = null
         disconnectJob?.cancel(); disconnectJob = null
         reconnectJob?.cancel(); reconnectJob = null
+        handoverJob?.cancel(); handoverJob = null
+        stateEventsJob?.cancel(); stateEventsJob = null
         listenersJob?.cancel()
+        synchronized(networkLock) {
+            availablePhysicalNetworks.clear()
+            activePhysicalNetwork = null
+        }
+        _usingFallbackDns.value = false
         proxyManager.stopImmediate()
         activeTunDnsResolver?.cancel(); activeTunDnsResolver = null
         activeTunInterceptEnabled = false
+        lastAppliedTunDnsIps = emptySet()
         isInternalReconnect = false
         isAlwaysOnSession = false
         cachedServerPushedDns = emptyList()
         recordSessionMeta(null, null, null, null, "")
-        lastPrivateKeyPassword = null
         _captivePortalDetected.value = false
         ConnectionSessionHolder.clear()
-        tunnelEngine.destroy()
-        closeVpnInterfaceQuietly()
+        val engineToDestroy = tunnelEngine
+        val vpnToClose = synchronized(vpnInterfaceLock) {
+            val prev = vpnInterface
+            vpnInterface = null
+            prev
+        }
+        lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetVpnInterfacePresent(false))
+        // Tear down native threads and TUN fd off the Main thread to prevent ANR on handleLock/pthread_join
+        Thread({
+            try { engineToDestroy.destroy() } catch (e: Exception) { Log.e(TAG, "Error destroying TunnelEngine", e) }
+            try { vpnToClose?.close() } catch (_: Exception) {}
+        }, "omnia-engine-destroy").apply { isDaemon = true; start() }
         serviceScope.coroutineContext[Job]?.cancelChildren()
         super.onDestroy()
     }

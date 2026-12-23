@@ -61,8 +61,12 @@ public:
     /* Create a new outbound TCP connection through the tunnel */
     int connectTcp(int connId, const std::string& host, int port);
 
-    /* Send data through an existing TCP connection */
+    /* Send data through an existing TCP connection.
+     * Returns >0 bytes accepted, 0 when send buffer is temporarily full (backpressure), <0 on error. */
     int sendTcpData(int connId, const uint8_t* data, int length);
+
+    /* Gracefully half-close the TX side after draining any queued sendBuffer bytes. */
+    void shutdownWriteTcp(int connId);
 
     /* Acknowledge received data to advance TCP receive window (backpressure flow control) */
     void acknowledgeTcpData(int connId, int length);

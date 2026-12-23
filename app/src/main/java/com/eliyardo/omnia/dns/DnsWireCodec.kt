@@ -3,12 +3,14 @@ package com.eliyardo.omnia.dns
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.security.SecureRandom
+import java.util.Locale
 
 /**
  * Pure-Kotlin RFC 1035 DNS wire-format encoder and safe bounded decoder.
  */
 object DnsWireCodec {
     const val TYPE_A = 1
+    const val TYPE_CNAME = 5
     const val TYPE_AAAA = 28
     private const val CLASS_IN = 1
     private const val HEADER_SIZE = 12
@@ -80,7 +82,13 @@ object DnsWireCodec {
         return ParsedQuestion(domain, qtype, qclass, txId)
     }
 
-    fun parseResponse(wire: ByteArray, expectedTxId: Int? = null): ParsedResponse? {
+    fun parseResponse(
+        wire: ByteArray,
+        expectedTxId: Int? = null,
+        expectedDomain: String? = null,
+        expectedQtype: Int? = null,
+        expectedQclass: Int? = null
+    ): ParsedResponse? {
         if (wire.size < HEADER_SIZE) return null
 
         val txId = readU16(wire, 0)
@@ -88,7 +96,8 @@ object DnsWireCodec {
 
         val flags = readU16(wire, 2)
         val isResponse = (flags and 0x8000) != 0
-        if (!isResponse) return null
+        val opcode = (flags and 0x7800) shr 11
+        if (!isResponse || opcode != 0) return null
 
         val truncated = (flags and 0x0200) != 0
         val rcode = flags and 0x000F
@@ -96,19 +105,29 @@ object DnsWireCodec {
         val anCount = readU16(wire, 6)
 
         var offset = HEADER_SIZE
-        // Skip questions
+        // Parse/skip questions and validate against expected query when provided
+        if ((expectedDomain != null || expectedQtype != null || expectedQclass != null) && qdCount != 1) {
+            return null
+        }
         for (i in 0 until qdCount) {
-            offset = skipName(wire, offset) ?: return null
-            if (offset + 4 > wire.size) return null
-            offset += 4 // QTYPE + QCLASS
+            val (qDomain, afterName) = readName(wire, offset) ?: return null
+            if (afterName + 4 > wire.size) return null
+            val qtype = readU16(wire, afterName)
+            val qclass = readU16(wire, afterName + 2)
+            if (expectedDomain != null && !qDomain.trimEnd('.').equals(expectedDomain.trimEnd('.'), ignoreCase = true)) {
+                return null
+            }
+            if (expectedQtype != null && qtype != expectedQtype) return null
+            if (expectedQclass != null && qclass != expectedQclass) return null
+            offset = afterName + 4 // QTYPE + QCLASS
         }
 
         val addresses = mutableListOf<String>()
         var minTtl = Int.MAX_VALUE
 
         for (i in 0 until anCount) {
-            offset = skipName(wire, offset) ?: break
-            if (offset + 10 > wire.size) break
+            offset = skipName(wire, offset) ?: return null
+            if (offset + 10 > wire.size) return null
 
             val rtype = readU16(wire, offset)
             val rclass = readU16(wire, offset + 2)
@@ -116,9 +135,17 @@ object DnsWireCodec {
             val rdLength = readU16(wire, offset + 8)
             offset += 10
 
-            if (offset + rdLength > wire.size) break
+            if (offset + rdLength > wire.size) return null
 
-            if (rclass == CLASS_IN && ((rtype == TYPE_A && rdLength == 4) || (rtype == TYPE_AAAA && rdLength == 16))) {
+            if (rclass == CLASS_IN && rtype == TYPE_CNAME && ttl < minTtl) {
+                minTtl = ttl
+            }
+            val typeAllowed = when (expectedQtype) {
+                TYPE_A -> rtype == TYPE_A && rdLength == 4
+                TYPE_AAAA -> rtype == TYPE_AAAA && rdLength == 16
+                else -> (rtype == TYPE_A && rdLength == 4) || (rtype == TYPE_AAAA && rdLength == 16)
+            }
+            if (rclass == CLASS_IN && typeAllowed) {
                 val ipBytes = wire.copyOfRange(offset, offset + rdLength)
                 val ipStr = try {
                     InetAddress.getByAddress(ipBytes).hostAddress
@@ -167,6 +194,8 @@ object DnsWireCodec {
             if (len == 0) return offset + 1
             if ((len and 0xC0) == 0xC0) {
                 if (offset + 1 >= buf.size) return null
+                val ptr = ((len and 0x3F) shl 8) or (buf[offset + 1].toInt() and 0xFF)
+                if (ptr < HEADER_SIZE || ptr >= offset) return null
                 return offset + 2
             }
             if ((len and 0xC0) != 0) return null // Reserved label type
@@ -191,7 +220,8 @@ object DnsWireCodec {
             if ((len and 0xC0) == 0xC0) {
                 if (offset + 1 >= buf.size) return null
                 val ptr = ((len and 0x3F) shl 8) or (buf[offset + 1].toInt() and 0xFF)
-                if (ptr >= buf.size) return null
+                // RFC 1035 compression pointers must refer backward to a prior message body offset
+                if (ptr < HEADER_SIZE || ptr >= offset) return null
                 if (nextOffset < 0) nextOffset = offset + 2
                 offset = ptr
                 if (++jumps > MAX_COMPRESSION_JUMPS) return null

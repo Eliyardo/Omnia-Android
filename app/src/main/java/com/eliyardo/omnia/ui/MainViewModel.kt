@@ -56,6 +56,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @android.annotation.SuppressLint("StaticFieldLeak") // Bound service reference cleared in onServiceDisconnected/onCleared
     private var service: ProxyVpnService? = null
     private var bound = false
+    private var bindRequested = false
 
     private val _crashLog = MutableStateFlow<String?>(null)
     val crashLog: StateFlow<String?> = _crashLog.asStateFlow()
@@ -78,6 +79,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val protocol: String,
         val hasAuth: Boolean,
         val hasCa: Boolean,
+        val hasPkcs12: Boolean = false,
         val caFingerprint: String? = null,
         val warnings: List<String>
     )
@@ -96,6 +98,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _captivePortalDetected = MutableStateFlow(false)
     val captivePortalDetected: StateFlow<Boolean> = _captivePortalDetected.asStateFlow()
+
+    private val _usingFallbackDns = MutableStateFlow(false)
+    val usingFallbackDns: StateFlow<Boolean> = _usingFallbackDns.asStateFlow()
+
+    private val _activeSessionIsTun = MutableStateFlow(false)
+    val activeSessionIsTun: StateFlow<Boolean> = _activeSessionIsTun.asStateFlow()
 
     private val _shouldMinimize = MutableStateFlow(false)
     val shouldMinimize: StateFlow<Boolean> = _shouldMinimize.asStateFlow()
@@ -178,12 +186,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 service?.tunnelEngine?.authChallenge?.collect { req ->
                     if (req != null) {
                         _authChallenge.value = req
+                    } else if (_authChallenge.value?.type != "static_challenge") {
+                        _authChallenge.value = null
                     }
                 }
             })
             serviceCollectJobs.add(viewModelScope.launch {
                 service?.captivePortalDetected?.collect { detected ->
                     _captivePortalDetected.value = detected
+                }
+            })
+            serviceCollectJobs.add(viewModelScope.launch {
+                service?.usingFallbackDns?.collect { fallback ->
+                    _usingFallbackDns.value = fallback
+                }
+            })
+            serviceCollectJobs.add(viewModelScope.launch {
+                service?.activeSessionIsTunFlow?.collect { isTun ->
+                    _activeSessionIsTun.value = isTun
                 }
             })
         }
@@ -193,9 +213,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             serviceCollectJobs.clear()
             service = null
             bound = false
+            clearCachedConnectCreds()
+            pendingConsentCreds = null
+            pendingShortcutConnect = false
+            _authChallenge.value = null
+            _trafficStats.value = TunnelEngine.TrafficStats()
             _tunnelState.value = TunnelState.Disconnected
             _connectionInfo.value = null
             _captivePortalDetected.value = false
+            _usingFallbackDns.value = false
+            _activeSessionIsTun.value = false
             _proxyState.value = ProxyState()
         }
     }
@@ -234,10 +261,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun bindToService() {
         val context = getApplication<Application>()
         val intent = Intent(context, ProxyVpnService::class.java)
-        try {
+        bindRequested = try {
             context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
         } catch (e: Exception) {
             Log.d(TAG, "Service not available yet", e)
+            false
         }
     }
 
@@ -300,6 +328,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     protocol = p.protocol,
                     hasAuth = p.hasAuth,
                     hasCa = p.hasCa,
+                    hasPkcs12 = p.hasPkcs12,
                     caFingerprint = p.caFingerprint,
                     warnings = parsed.warnings
                 )
@@ -379,6 +408,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 protocol = p.protocol,
                                 hasAuth = p.hasAuth,
                                 hasCa = p.hasCa,
+                                hasPkcs12 = p.hasPkcs12,
                                 caFingerprint = p.caFingerprint,
                                 warnings = parsed.warnings
                             )
@@ -435,12 +465,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (profile.isCorrupted) {
-                _errorMessage.value = "Selected profile is corrupted (${profile.decryptionError ?: "decryption failed"}). Please re-import or edit this profile."
+                _errorMessage.value = "Selected profile is corrupted (${profile.decryptionError ?: "decryption failed"}). Please delete and re-import this profile."
                 return
             }
 
             viewModelScope.launch {
-                val saved = withContext(Dispatchers.IO) { credentialStore.load(profile.id) }
+                val loadResult = withContext(Dispatchers.IO) { credentialStore.loadWithResult(profile.id) }
+                val saved = (loadResult as? CredentialStore.LoadResult.Found)?.credentials
                 val resolvedUser = username ?: profile.inlineUsername?.takeIf { it.isNotBlank() } ?: saved?.username
                 val resolvedPass = password ?: profile.inlinePassword?.takeIf { it.isNotEmpty() } ?: saved?.password
                 val resolvedKeyPass = privateKeyPassword ?: saved?.privateKeyPassword?.takeIf { it.isNotEmpty() }
@@ -450,6 +481,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val needsStaticChallenge = !profile.staticChallenge.isNullOrBlank() && challengeResponse.isNullOrEmpty()
 
                 if (needsUserPass || needsKeyPass) {
+                    if (loadResult is CredentialStore.LoadResult.DecryptError) {
+                        _errorMessage.value = "${loadResult.message}. Please re-enter your credentials."
+                    }
                     pendingShortcutConnect = fromShortcut
                     _showCredentialsDialog.value = true
                     return@launch
@@ -468,11 +502,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     return@launch
                 }
-
-                lastConnectProfileId = profile.id
-                lastConnectUsername = resolvedUser
-                lastConnectPassword = resolvedPass
-                lastConnectKeyPassword = resolvedKeyPass
 
                 val content = withContext(Dispatchers.IO) {
                     profileManager.getProfileContent(profile.id)
@@ -512,17 +541,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 try {
                     context.startForegroundService(intent)
+                    lastConnectProfileId = profile.id
+                    lastConnectUsername = resolvedUser
+                    lastConnectPassword = resolvedPass
+                    lastConnectKeyPassword = resolvedKeyPass
                     TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "UI", "Connecting to ${profile.name}")
                     if ((fromShortcut || pendingShortcutConnect) && settings.shortcutMinimize.first()) {
                         _shouldMinimize.value = true
                     }
                     pendingShortcutConnect = false
                 } catch (e: Throwable) {
+                    pendingShortcutConnect = false
+                    clearCachedConnectCreds()
                     Log.e(TAG, "Failed to start foreground service", e)
                     _errorMessage.value = "Failed to start service: ${e.message}"
                 }
 
-                if (!bound) bindToService()
+                if (!bound && !bindRequested) bindToService()
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Fatal error in connect()", t)
@@ -616,7 +651,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val sw = java.io.StringWriter()
             val pw = java.io.PrintWriter(sw)
             t.printStackTrace(pw)
-            val logContent = "ViewModel Crash: ${t.message}\n$sw"
+            val logContent = TunnelLogBuffer.sanitizeMultiline("ViewModel Crash: ${t.message}\n$sw")
             OmniaApp.writeCrashLog(getApplication(), logContent)
             val bytes = logContent.toByteArray(Charsets.UTF_8)
             _crashLog.value = if (bytes.size > OmniaApp.MAX_CRASH_LOG_BYTES) {
@@ -724,12 +759,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         serviceCollectJobs.forEach { it.cancel() }
         serviceCollectJobs.clear()
-        if (bound) {
+        clearCachedConnectCreds()
+        pendingConsentCreds = null
+        pendingShortcutConnect = false
+        _authChallenge.value = null
+        _trafficStats.value = TunnelEngine.TrafficStats()
+        _activeSessionIsTun.value = false
+        if (bindRequested || bound) {
             try {
                 getApplication<Application>().unbindService(serviceConnection)
             } catch (e: Exception) {
                 Log.d(TAG, "Error unbinding service", e)
             }
+            bindRequested = false
             bound = false
         }
         service = null

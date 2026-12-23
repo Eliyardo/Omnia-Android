@@ -339,4 +339,173 @@ class OvpnParserTest {
         assertEquals("myuser", p.inlineUsername)
         assertEquals("<key>not_really_a_key", p.inlinePassword)
     }
+
+    @Test
+    fun testPkcs12OnlyProfileIsValidWithoutCaTag() {
+        val ovpn = """
+            client
+            dev tun
+            proto udp
+            remote vpn.example.com 1194
+            remote-cert-tls server
+            <pkcs12>
+            MIIK...base64...
+            </pkcs12>
+        """.trimIndent()
+        val result = parser.parse(ovpn, "bundle.ovpn")
+        assertNotNull("PKCS#12-only profile should be valid", result.profile)
+        assertTrue("No CA error should be emitted", result.errors.isEmpty())
+        val p = result.profile!!
+        assertFalse(p.hasCa)
+        assertTrue(p.hasPkcs12)
+        assertTrue(p.isValid)
+    }
+
+    @Test
+    fun testConnectionBlocksParseWithoutMismatchedTagWarning() {
+        val ovpn = """
+            client
+            dev tun
+            remote-cert-tls server
+            <connection>
+            remote primary.example.com 443 tcp
+            </connection>
+            <connection>
+            remote backup.example.com 1194 udp
+            </connection>
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIIB...
+            -----END CERTIFICATE-----
+            </ca>
+        """.trimIndent()
+        val result = parser.parse(ovpn, "multi-conn.ovpn")
+        assertNotNull(result.profile)
+        assertTrue("Expected no closing-tag warnings, got: ${result.warnings}",
+            result.warnings.none { it.contains("closing tag", ignoreCase = true) })
+        val p = result.profile!!
+        assertEquals("primary.example.com", p.remoteHost)
+        assertEquals(443, p.remotePort)
+        assertEquals("tcp", p.protocol)
+    }
+
+    @Test
+    fun testUnclosedAndStrayConnectionTagsReported() {
+        val unclosed = """
+            client
+            <connection>
+            remote vpn.example.com 1194
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIIB...
+            -----END CERTIFICATE-----
+            </ca>
+        """.trimIndent()
+        val unclosedResult = parser.parse(unclosed, "unclosed-conn.ovpn")
+        assertNull(unclosedResult.profile)
+        assertTrue(unclosedResult.errors.any { it.contains("connection", ignoreCase = true) })
+
+        val stray = """
+            client
+            remote vpn.example.com 1194
+            </connection>
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIIB...
+            -----END CERTIFICATE-----
+            </ca>
+        """.trimIndent()
+        val strayResult = parser.parse(stray, "stray-conn.ovpn")
+        assertNotNull(strayResult.profile)
+        assertTrue(strayResult.warnings.any { it.contains("</connection>", ignoreCase = true) })
+    }
+
+    @Test
+    fun testClosingKeyTagPasswordPreservedVerbatim() {
+        val ovpn = """
+            client
+            remote vpn.example.com 1194
+            <ca>
+            MIIB...
+            </ca>
+            <auth-user-pass>
+            alice
+            </key>secret
+            </auth-user-pass>
+        """.trimIndent()
+        val result = parser.parse(ovpn, "keytag.ovpn")
+        assertNotNull(result.profile)
+        assertEquals("alice", result.profile!!.inlineUsername)
+        assertEquals("</key>secret", result.profile!!.inlinePassword)
+        assertTrue(result.warnings.none { it.contains("mismatched", ignoreCase = true) })
+    }
+
+    @Test
+    fun testEmptyCaAndPkcs12AndInvalidPortOrProtoRejected() {
+        val emptyCa = "client\nremote vpn.example.com 1194\n<ca>\n   \n</ca>\n"
+        assertNull(parser.parse(emptyCa, "empty-ca.ovpn").profile)
+
+        val emptyP12 = "client\nremote vpn.example.com 1194\n<pkcs12>\n</pkcs12>\n"
+        assertNull(parser.parse(emptyP12, "empty-p12.ovpn").profile)
+
+        val badPort = "client\nremote vpn.example.com 70000\n<ca>\nMIIB...\n</ca>\n"
+        assertNull(parser.parse(badPort, "bad-port.ovpn").profile)
+
+        val badProto = "client\nremote vpn.example.com 1194\nproto sctp\n<ca>\nMIIB...\n</ca>\n"
+        assertNull(parser.parse(badProto, "bad-proto.ovpn").profile)
+    }
+
+    @Test
+    fun testMultiCertCaBundleFingerprintAndSecondConnectionScoping() {
+        val singleCert = """
+            client
+            remote-cert-tls server
+            <connection>
+            remote primary.example.com 443 tcp
+            </connection>
+            <connection>
+            remote backup.example.com 1194 udp
+            port 9999
+            proto udp
+            </connection>
+            <ca>
+            AQID
+            </ca>
+        """.trimIndent()
+        val twoCerts = singleCert.replace("</ca>", "BAUG\n</ca>")
+
+        val r1 = parser.parse(singleCert, "one.ovpn")
+        val r2 = parser.parse(twoCerts, "two.ovpn")
+        assertNotNull(r1.profile)
+        assertNotNull(r2.profile)
+        assertEquals(443, r1.profile!!.remotePort)
+        assertEquals("tcp", r1.profile!!.protocol)
+        assertNotEquals(
+            "Appending a second CA cert must change CA bundle fingerprint",
+            r1.profile!!.caFingerprint,
+            r2.profile!!.caFingerprint
+        )
+    }
+
+    @Test
+    fun testTurkishLocaleParsesDirectivesAndProtocols() {
+        val prev = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale("tr", "TR"))
+            val ovpn = """
+                CLIENT
+                REMOTE vpn.example.com 1194 TCP
+                CIPHER AES-256-GCM
+                REMOTE-CERT-TLS server
+                <CA>
+                MIIB...
+                </CA>
+            """.trimIndent()
+            val result = parser.parse(ovpn, "turkish.ovpn")
+            assertNotNull("Expected valid profile under Turkish locale: ${result.errors}", result.profile)
+            assertEquals("tcp", result.profile!!.protocol)
+        } finally {
+            java.util.Locale.setDefault(prev)
+        }
+    }
 }

@@ -27,32 +27,31 @@ object VpnNetworkUtils {
                     if (net !in this) add(net)
                 }
             }
-            val selectedNet = candidateNetworks.firstOrNull { net ->
-                val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            } ?: candidateNetworks.firstOrNull { net ->
-                val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
+            val physicalNets = candidateNetworks.filter { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@filter false
                 !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            } ?: return emptyList()
+            }
+            if (physicalNets.isEmpty()) return emptyList()
 
-            val linkProps = cm.getLinkProperties(selectedNet) ?: return emptyList()
-            for (la in linkProps.linkAddresses) {
-                val addr = la.address
-                val prefix = la.prefixLength
-                if (addr is Inet4Address && !addr.isLoopbackAddress && ipv6Only != true) {
-                    if (prefix <= 0 || prefix > 32) continue
-                    val ipInt = ByteBuffer.wrap(addr.address).int
-                    val mask = -1 shl (32 - prefix)
-                    val netInt = ipInt and mask
-                    val netAddr = InetAddress.getByAddress(
-                        ByteBuffer.allocate(4).putInt(netInt).array()
-                    ).hostAddress
-                    if (netAddr != null) {
-                        result.add("$netAddr/$prefix")
+            for (net in physicalNets) {
+                val linkProps = cm.getLinkProperties(net) ?: continue
+                for (la in linkProps.linkAddresses) {
+                    val addr = la.address
+                    val prefix = la.prefixLength
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && ipv6Only != true) {
+                        if (prefix <= 0 || prefix > 32) continue
+                        val ipInt = ByteBuffer.wrap(addr.address).int
+                        val mask = -1 shl (32 - prefix)
+                        val netInt = ipInt and mask
+                        val netAddr = InetAddress.getByAddress(
+                            ByteBuffer.allocate(4).putInt(netInt).array()
+                        ).hostAddress
+                        if (netAddr != null) {
+                            result.add("$netAddr/$prefix")
+                        }
+                    } else if (addr is Inet6Address && addr.isLinkLocalAddress && ipv6Only != false) {
+                        result.add("fe80::/10")
                     }
-                } else if (addr is Inet6Address && addr.isLinkLocalAddress && ipv6Only != false) {
-                    result.add("fe80::/10")
                 }
             }
         } catch (e: Exception) {

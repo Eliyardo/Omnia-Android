@@ -25,13 +25,13 @@ sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1"
 
 Omnia is organized into clean, focused layers:
 - `com.eliyardo.omnia.dns`: Syntax-driven custom DNS endpoint parser (`DnsEndpoint.kt`), RFC 1035 wire codec (`DnsWireCodec.kt`), and zero-leak UDP/TCP/DoT/DoH resolver (`TunnelDnsResolver.kt`).
-- `com.eliyardo.omnia.tunnel`: Native OpenVPN 3 Core and lwIP userspace tunnel engine (`TunnelEngine.kt`).
-- `com.eliyardo.omnia.proxy`: Shared base (`ProxyServerBase.kt`), SOCKS5 (`Socks5Server.kt`), and HTTP CONNECT (`HttpProxyServer.kt`) proxy servers.
-- `com.eliyardo.omnia.profile`: OpenVPN profile parser (`OvpnParser.kt`) and encrypted profile storage (`ProfileManager.kt`).
-- `com.eliyardo.omnia.security`: Android Keystore-backed AES-256-GCM encryption (`KeystoreHelper.kt`).
-- `com.eliyardo.omnia.service`: Background service (`ProxyVpnService.kt`), Quick Settings tile (`OmniaTileService.kt`), connection session staging (`ConnectionSessionHolder.kt`), and notification/network helpers.
+- `com.eliyardo.omnia.tunnel`: Native OpenVPN 3 Core and lwIP userspace tunnel engine (`TunnelEngine.kt`) and redacted in-memory log buffer (`TunnelLogBuffer.kt`).
+- `com.eliyardo.omnia.proxy`: Shared base (`ProxyServerBase.kt`), byte-bounded relay queue (`RelayByteQueue.kt`), SOCKS5 (`Socks5Server.kt`), and HTTP CONNECT (`HttpProxyServer.kt`) proxy servers.
+- `com.eliyardo.omnia.profile`: OpenVPN profile parser (`OvpnParser.kt`), encrypted profile storage (`ProfileManager.kt`), and SSRF-filtered HTTPS profile fetcher (`ProfileUrlFetcher.kt`).
+- `com.eliyardo.omnia.security`: Android Keystore-backed AES-256-GCM encryption (`KeystoreHelper.kt`) and per-profile encrypted credential storage (`CredentialStore.kt`).
+- `com.eliyardo.omnia.service`: Background service (`ProxyVpnService.kt`), proxy lifecycle manager (`ProxyLifecycleManager.kt`), route/DNS policy (`VpnRoutePolicy.kt`), tunnel state machine (`TunnelLifecycleStateMachine.kt`), Quick Settings tile (`OmniaTileService.kt`), connection session staging (`ConnectionSessionHolder.kt`), and notification/network helpers.
 - `com.eliyardo.omnia.settings`: Reactive DataStore preferences (`AppSettings.kt`).
-- `com.eliyardo.omnia.ui`: Jetpack Compose UI screens, dialogs, and modular settings sections (`SettingsDnsSection.kt`, `SettingsProtocolSection.kt`, `SettingsProxySection.kt`, `SettingsComponents.kt`).
+- `com.eliyardo.omnia.ui`: Jetpack Compose UI screens (`MainScreen.kt`, `SettingsScreen.kt`, `LogsScreen.kt`, `SplitTunnelScreen.kt`), dialogs (`MainDialogs.kt`, `EditProfileDialog.kt`), status/hero components (`MainComponents.kt`, `MainStatusCard.kt`), and modular settings sections (`SettingsDnsSection.kt`, `SettingsProtocolSection.kt`, `SettingsProxySection.kt`, `SettingsComponents.kt`).
 - `app/src/main/cpp`: Native C++20 glue layer connecting OpenVPN 3 Core, lwIP (IPv4 userspace stack), the TUN DNS interception shim, and JNI.
 
 ---
@@ -49,13 +49,13 @@ All code contributions must adhere to strict security best practices:
    - Always compare credentials and security tokens in constant time using `java.security.MessageDigest.isEqual()`.
 
 3. **Input Sanitization & Parser Safety**:
-   - All profile imports and edits must pass through `OvpnParser.kt` and CRLF / XML-injection sanitization.
+   - All profile imports and edits must pass through `OvpnParser.kt` and strict CRLF / host / tag validation (rejecting malformed inputs rather than silently mutating credentials).
    - Executable script directives (`up`, `down`, `script-security`, `plugin`) are unsupported on Android and must remain strictly stripped from stored configurations.
 
 4. **Native Thread Safety**:
    - Native C++ code must maintain clear lock hierarchies to prevent deadlocks (e.g., lock order between lwIP and OpenVPN event loops).
    - Never use unsafe legacy C functions (`strcpy`, `sprintf`, `gets`). Use standard C++ string formatting and bounded buffers.
-   - Native builds must preserve compiler hardening flags: `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, and `-fno-strict-overflow`.
+   - Native builds must preserve compiler hardening flags: `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2` (non-Debug builds), and `-fno-strict-overflow`.
 
 ---
 
