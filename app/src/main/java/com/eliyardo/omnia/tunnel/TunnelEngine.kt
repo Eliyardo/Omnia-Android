@@ -131,12 +131,20 @@ class TunnelEngine {
             _connectionInfo.value = null
             _authChallenge.value = null
             _state.value = TunnelState.Connecting()
+            val profileBytes = profileContent.toByteArray(Charsets.UTF_8)
+            val userBytes = (username ?: "").toByteArray(Charsets.UTF_8)
+            val passBytes = (password ?: "").toByteArray(Charsets.UTF_8)
+            val upUserBytes = upstreamProxyUser.toByteArray(Charsets.UTF_8)
+            val upPassBytes = upstreamProxyPass.toByteArray(Charsets.UTF_8)
+            val keyPassBytes = privateKeyPassword.toByteArray(Charsets.UTF_8)
+            val chalRespBytes = challengeResponse.toByteArray(Charsets.UTF_8)
+            val dynCookieBytes = dynamicChallengeCookie.toByteArray(Charsets.UTF_8)
             return try {
                 nativeConnect(
                     nativeHandle,
-                    profileContent,
-                    username ?: "",
-                    password ?: "",
+                    profileBytes,
+                    userBytes,
+                    passBytes,
                     isTunMode,
                     securityLevel,
                     enforceTls13,
@@ -146,19 +154,28 @@ class TunnelEngine {
                     bypassLanTun,
                     upstreamProxyHost,
                     upstreamProxyPort,
-                    upstreamProxyUser,
-                    upstreamProxyPass,
+                    upUserBytes,
+                    upPassBytes,
                     upstreamProxyAllowCleartext,
                     interceptDns,
-                    privateKeyPassword,
-                    challengeResponse,
-                    dynamicChallengeCookie,
+                    keyPassBytes,
+                    chalRespBytes,
+                    dynCookieBytes,
                     seamlessTunnel
                 ) == 0
             } catch (t: Throwable) {
                 Log.e(TAG, "nativeConnect threw exception", t)
                 _state.value = TunnelState.Error("Native connect error: ${t.message}")
                 false
+            } finally {
+                profileBytes.fill(0)
+                userBytes.fill(0)
+                passBytes.fill(0)
+                upUserBytes.fill(0)
+                upPassBytes.fill(0)
+                keyPassBytes.fill(0)
+                chalRespBytes.fill(0)
+                dynCookieBytes.fill(0)
             }
         } finally {
             handleLock.writeLock().unlock()
@@ -600,9 +617,9 @@ class TunnelEngine {
     private external fun nativeInit(): Long
     private external fun nativeConnect(
         handle: Long,
-        profile: String,
-        username: String,
-        password: String,
+        profileUtf8: ByteArray,
+        usernameUtf8: ByteArray,
+        passwordUtf8: ByteArray,
         isTunMode: Boolean,
         securityLevel: String,
         enforceTls13: Boolean,
@@ -612,13 +629,13 @@ class TunnelEngine {
         bypassLanTun: Boolean,
         upstreamProxyHost: String,
         upstreamProxyPort: Int,
-        upstreamProxyUser: String,
-        upstreamProxyPass: String,
+        upstreamProxyUserUtf8: ByteArray,
+        upstreamProxyPassUtf8: ByteArray,
         upstreamProxyAllowCleartext: Boolean,
         interceptDns: Boolean,
-        privateKeyPassword: String,
-        challengeResponse: String,
-        dynamicChallengeCookie: String,
+        privateKeyPasswordUtf8: ByteArray,
+        challengeResponseUtf8: ByteArray,
+        dynamicChallengeCookieUtf8: ByteArray,
         seamlessTunnel: Boolean
     ): Int
     private external fun nativeDisconnect(handle: Long)

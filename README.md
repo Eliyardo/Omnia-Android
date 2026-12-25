@@ -63,7 +63,7 @@ The application operates in two distinct modes:
 - **Dual-Stack IPv6 Leak Protection**: In TUN mode, configures a dummy IPv6 ULA route (`fd00::1/128` and `::/0`) whenever IPv6 is unconfigured or disabled, ensuring dual-stack Android devices do not leak `AAAA` queries over physical interfaces.
 
 ### Profile & Credential Management
-- **Profile Import**: Parses standard `.ovpn` configuration files (or fetches via HTTPS URL with SSRF checks), requiring inline certificate/key blocks (`<ca>` or `<pkcs12>`, plus optional `<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`). External CA file references are rejected with a clear error because Android sandboxing restricts arbitrary file access.
+- **Profile Import**: Parses standard `.ovpn` configuration files (or fetches via HTTPS URL with SSRF checks), requiring inline certificate/key blocks (`<ca>` or `<pkcs12>`, plus optional `<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`, `<crl-verify>`). External CA and CRL file references are rejected with a clear error because Android sandboxing restricts arbitrary file access.
 - **Encrypted Credential Storage**: Passwords and proxy credentials are encrypted at rest using AES-256-GCM backed by the Android Keystore. Profiles are staged and stored via AES-256-GCM AEAD encryption with profile ID bound as AAD.
 - **In-App Profile Editor**: Allows modifying remote addresses, ports, protocols, and authentication credentials with strict host/protocol validation and preservation of secondary remote endpoints.
 

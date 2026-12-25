@@ -43,7 +43,7 @@ abstract class ProxyServerBase(
         const val RELAY_READ_TICK_MS = 30_000      // 30s read tick to check bidirectional activity
         const val SEND_BACKPRESSURE_WAIT_MS = 200L
         const val MAX_CONCURRENT_CONNECTIONS = 64
-        const val POOL_THREADS = MAX_CONCURRENT_CONNECTIONS * 2 + 2
+        const val POOL_THREADS = MAX_CONCURRENT_CONNECTIONS * 2 + 12 // Headroom for accept loop and bounded proxy DNS
         const val RELAY_MAX_QUEUED_BYTES = RelayByteQueue.DEFAULT_MAX_BYTES
     }
 

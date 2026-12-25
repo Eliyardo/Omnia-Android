@@ -8,7 +8,8 @@
 
 /* --- Core lwIP settings for NO_SYS (bare-metal / single-thread event loop) --- */
 #define NO_SYS                      1
-#define LWIP_NOASSERT               1
+/* Keep lwIP assertions enabled across Debug and Release (halting via abort() in cc.h) to fail closed on violated invariants */
+#define LWIP_NOASSERT               0
 #define LWIP_SOCKET                 0
 #define LWIP_NETCONN                0
 #define SYS_LIGHTWEIGHT_PROT        0

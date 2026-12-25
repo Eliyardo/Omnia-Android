@@ -128,4 +128,88 @@ class HttpProxyProtocolTest {
         val rewrittenBareLf = server.buildRewrittenPlainHttpRequest("GET", "/test", bareLf)
         assertFalse(rewrittenBareLf.contains("Injected: 1"))
     }
+
+    @Test
+    fun testBuildRewrittenPlainHttpRequestNormalizesHostFromUri() {
+        val raw = "GET http://origin.example:8080/items HTTP/1.1\r\n" +
+            "Host: spoofed.attacker.example\r\n" +
+            "User-Agent: Test/1.0\r\n\r\n"
+        val server = HttpProxyServer(tunnelEngine = engine)
+        val rewritten = server.buildRewrittenPlainHttpRequest(
+            "GET",
+            "/items",
+            raw.split("\r\n"),
+            targetHost = "origin.example",
+            targetPort = 8080
+        )
+        assertTrue(rewritten.contains("Host: origin.example:8080\r\n"))
+        assertFalse(rewritten.contains("spoofed.attacker.example"))
+    }
+
+    @Test
+    fun testParseRequestFramingRejectsAmbiguousOrInvalidHeaders() {
+        val server = HttpProxyServer(tunnelEngine = engine)
+        assertEquals(
+            HttpProxyServer.PlainHttpRequestFraming(contentLength = 5L, isChunked = false),
+            server.parseRequestFraming(listOf("POST http://a/ HTTP/1.1", "Content-Length: 5", ""))
+        )
+        assertEquals(
+            HttpProxyServer.PlainHttpRequestFraming(contentLength = null, isChunked = true),
+            server.parseRequestFraming(listOf("POST http://a/ HTTP/1.1", "Transfer-Encoding: chunked", ""))
+        )
+        assertNull(server.parseRequestFraming(listOf("POST http://a/ HTTP/1.1", "Content-Length: 5", "Transfer-Encoding: chunked", "")))
+        assertNull(server.parseRequestFraming(listOf("POST http://a/ HTTP/1.1", "Content-Length: 5", "Content-Length: 7", "")))
+        assertNull(server.parseRequestFraming(listOf("POST http://a/ HTTP/1.1", "Content-Length: -1", "")))
+        assertNull(server.parseRequestFraming(listOf("POST http://a/ HTTP/1.1", "Transfer-Encoding: gzip, chunked", "")))
+    }
+
+    @Test
+    fun testForwardSingleHttpRequestBodyNeverForwardsPipelinedSecondRequest() = kotlinx.coroutines.runBlocking {
+        val server = HttpProxyServer(tunnelEngine = engine)
+        val smuggled = "GET http://other.example/secret HTTP/1.1\r\nHost: other.example\r\nProxy-Authorization: Basic c2VjcmV0\r\nCookie: sid=evil\r\n\r\n"
+
+        // 1. Content-Length: 5 -> only "hello" forwarded, pipelined request untouched
+        val clStream = ByteArrayInputStream(("hello$smuggled").toByteArray(Charsets.US_ASCII))
+        val clOut = java.io.ByteArrayOutputStream()
+        val clOk = server.forwardSingleHttpRequestBody(
+            clientInput = clStream,
+            framing = HttpProxyServer.PlainHttpRequestFraming(contentLength = 5L, isChunked = false),
+            sendFn = { buf, off, len -> clOut.write(buf, off, len); len },
+            sendReadySignal = kotlinx.coroutines.channels.Channel(kotlinx.coroutines.channels.Channel.CONFLATED),
+            connectionClosed = java.util.concurrent.atomic.AtomicBoolean(false),
+            isActiveServer = { true }
+        )
+        assertTrue(clOk)
+        assertEquals("hello", clOut.toString(Charsets.US_ASCII.name()))
+        assertFalse(clOut.toString(Charsets.US_ASCII.name()).contains("other.example"))
+
+        // 2. Chunked -> only "5\r\nhello\r\n0\r\n\r\n" forwarded, pipelined request untouched
+        val chunkedStream = ByteArrayInputStream(("5\r\nhello\r\n0\r\n\r\n$smuggled").toByteArray(Charsets.US_ASCII))
+        val chunkedOut = java.io.ByteArrayOutputStream()
+        val chunkedOk = server.forwardSingleHttpRequestBody(
+            clientInput = chunkedStream,
+            framing = HttpProxyServer.PlainHttpRequestFraming(contentLength = null, isChunked = true),
+            sendFn = { buf, off, len -> chunkedOut.write(buf, off, len); len },
+            sendReadySignal = kotlinx.coroutines.channels.Channel(kotlinx.coroutines.channels.Channel.CONFLATED),
+            connectionClosed = java.util.concurrent.atomic.AtomicBoolean(false),
+            isActiveServer = { true }
+        )
+        assertTrue(chunkedOk)
+        assertEquals("5\r\nhello\r\n0\r\n\r\n", chunkedOut.toString(Charsets.US_ASCII.name()))
+        assertFalse(chunkedOut.toString(Charsets.US_ASCII.name()).contains("other.example"))
+
+        // 3. No body (GET) -> zero bytes forwarded
+        val getStream = ByteArrayInputStream(smuggled.toByteArray(Charsets.US_ASCII))
+        val getOut = java.io.ByteArrayOutputStream()
+        val getOk = server.forwardSingleHttpRequestBody(
+            clientInput = getStream,
+            framing = HttpProxyServer.PlainHttpRequestFraming(contentLength = null, isChunked = false),
+            sendFn = { buf, off, len -> getOut.write(buf, off, len); len },
+            sendReadySignal = kotlinx.coroutines.channels.Channel(kotlinx.coroutines.channels.Channel.CONFLATED),
+            connectionClosed = java.util.concurrent.atomic.AtomicBoolean(false),
+            isActiveServer = { true }
+        )
+        assertTrue(getOk)
+        assertEquals(0, getOut.size())
+    }
 }

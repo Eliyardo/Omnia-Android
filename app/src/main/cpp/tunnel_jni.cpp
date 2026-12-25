@@ -6,6 +6,28 @@
 #include <jni.h>
 #include <string>
 
+static void wipeString(std::string& s) {
+    volatile char* p = s.data();
+    for (size_t i = 0; i < s.size(); ++i) {
+        p[i] = 0;
+    }
+    s.clear();
+}
+
+static std::string jbyteArrayToUtf8String(JNIEnv* env, jbyteArray arr) {
+    if (!arr) return "";
+    jsize len = env->GetArrayLength(arr);
+    if (len <= 0) return "";
+    std::string out(static_cast<size_t>(len), '\0');
+    env->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte*>(out.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        wipeString(out);
+        return "";
+    }
+    return out;
+}
+
 static std::string jstringToString(JNIEnv* env, jstring jstr) {
     if (!jstr) return "";
     const char* utf = env->GetStringUTFChars(jstr, nullptr);
@@ -33,52 +55,62 @@ Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeInit(JNIEnv* env, jobject thiz
 JNIEXPORT jint JNICALL
 Java_com_eliyardo_omnia_tunnel_TunnelEngine_nativeConnect(
         JNIEnv* env, jobject /*thiz*/,
-        jlong handle, jstring profile, jstring username, jstring password,
+        jlong handle, jbyteArray profileUtf8, jbyteArray usernameUtf8, jbyteArray passwordUtf8,
         jboolean isTunMode,
         jstring securityLevel, jboolean enforceTls13,
         jstring protoOverride, jint connTimeout,
         jboolean ipv6Enabled, jboolean bypassLanTun,
         jstring upstreamProxyHost, jint upstreamProxyPort,
-        jstring upstreamProxyUser, jstring upstreamProxyPass,
+        jbyteArray upstreamProxyUserUtf8, jbyteArray upstreamProxyPassUtf8,
         jboolean upstreamProxyAllowCleartext,
         jboolean interceptDns,
-        jstring privateKeyPassword,
-        jstring challengeResponse,
-        jstring dynamicChallengeCookie,
+        jbyteArray privateKeyPasswordUtf8,
+        jbyteArray challengeResponseUtf8,
+        jbyteArray dynamicChallengeCookieUtf8,
         jboolean seamlessTunnel) {
     auto* engine = reinterpret_cast<TunnelEngine*>(handle);
     if (!engine) return -1;
 
-    std::string prof = jstringToString(env, profile);
-    std::string user = jstringToString(env, username);
-    std::string pass = jstringToString(env, password);
+    // Decode standard UTF-8 byte arrays rather than Modified UTF-8 jstrings so 4-byte emoji/supplementary chars stay intact
+    std::string prof = jbyteArrayToUtf8String(env, profileUtf8);
+    std::string user = jbyteArrayToUtf8String(env, usernameUtf8);
+    std::string pass = jbyteArrayToUtf8String(env, passwordUtf8);
     std::string secLevel = jstringToString(env, securityLevel);
     std::string proto = jstringToString(env, protoOverride);
     std::string upHost = jstringToString(env, upstreamProxyHost);
-    std::string upUser = jstringToString(env, upstreamProxyUser);
-    std::string upPass = jstringToString(env, upstreamProxyPass);
-    std::string keyPass = jstringToString(env, privateKeyPassword);
-    std::string chalResp = jstringToString(env, challengeResponse);
-    std::string dynCookie = jstringToString(env, dynamicChallengeCookie);
+    std::string upUser = jbyteArrayToUtf8String(env, upstreamProxyUserUtf8);
+    std::string upPass = jbyteArrayToUtf8String(env, upstreamProxyPassUtf8);
+    std::string keyPass = jbyteArrayToUtf8String(env, privateKeyPasswordUtf8);
+    std::string chalResp = jbyteArrayToUtf8String(env, challengeResponseUtf8);
+    std::string dynCookie = jbyteArrayToUtf8String(env, dynamicChallengeCookieUtf8);
 
-    return engine->connect(prof, user, pass,
-                           isTunMode == JNI_TRUE,
-                           secLevel,
-                           enforceTls13 == JNI_TRUE,
-                           proto,
-                           (int)connTimeout,
-                           ipv6Enabled == JNI_TRUE,
-                           bypassLanTun == JNI_TRUE,
-                           upHost,
-                           (int)upstreamProxyPort,
-                           upUser,
-                           upPass,
-                           upstreamProxyAllowCleartext == JNI_TRUE,
-                           interceptDns == JNI_TRUE,
-                           keyPass,
-                           chalResp,
-                           dynCookie,
-                           seamlessTunnel == JNI_TRUE);
+    int res = engine->connect(prof, user, pass,
+                              isTunMode == JNI_TRUE,
+                              secLevel,
+                              enforceTls13 == JNI_TRUE,
+                              proto,
+                              (int)connTimeout,
+                              ipv6Enabled == JNI_TRUE,
+                              bypassLanTun == JNI_TRUE,
+                              upHost,
+                              (int)upstreamProxyPort,
+                              upUser,
+                              upPass,
+                              upstreamProxyAllowCleartext == JNI_TRUE,
+                              interceptDns == JNI_TRUE,
+                              keyPass,
+                              chalResp,
+                              dynCookie,
+                              seamlessTunnel == JNI_TRUE);
+    wipeString(prof);
+    wipeString(user);
+    wipeString(pass);
+    wipeString(upUser);
+    wipeString(upPass);
+    wipeString(keyPass);
+    wipeString(chalResp);
+    wipeString(dynCookie);
+    return res;
 }
 
 JNIEXPORT void JNICALL

@@ -508,4 +508,38 @@ class OvpnParserTest {
             java.util.Locale.setDefault(prev)
         }
     }
+
+    @Test
+    fun testCrlVerifyInlineAcceptedAndExternalOrEmptyRejected() {
+        val inlineCrl = """
+            client
+            remote vpn.example.com 1194
+            remote-cert-tls server
+            <ca>
+            AQID
+            </ca>
+            <crl-verify>
+            -----BEGIN X509 CRL-----
+            MIIB...
+            -----END X509 CRL-----
+            </crl-verify>
+        """.trimIndent()
+        val okRes = parser.parse(inlineCrl, "inline-crl.ovpn")
+        assertNotNull("Inline <crl-verify> must be accepted: ${okRes.errors}", okRes.profile)
+        assertTrue(okRes.profile!!.rawContent.contains("<crl-verify>"))
+
+        val updated = ProfileManager.updateRawContent(inlineCrl, "vpn2.example.com", 443, "tcp", null, null)
+        assertTrue("ProfileManager.updateRawContent must preserve inline <crl-verify>", updated.contains("-----BEGIN X509 CRL-----"))
+
+        val externalCrl = "client\nremote vpn.example.com 1194\n<ca>\nAQID\n</ca>\ncrl-verify crl.pem\n"
+        val extRes = parser.parse(externalCrl, "ext-crl.ovpn")
+        assertNull("External crl-verify file must be rejected as an error", extRes.profile)
+        assertTrue(extRes.errors.any { it.contains("crl-verify", ignoreCase = true) })
+
+        val emptyCrl = "client\nremote vpn.example.com 1194\n<ca>\nAQID\n</ca>\n<crl-verify>\n  \n</crl-verify>\n"
+        assertNull(parser.parse(emptyCrl, "empty-crl.ovpn").profile)
+
+        val bareCrl = "client\nremote vpn.example.com 1194\n<ca>\nAQID\n</ca>\ncrl-verify\n"
+        assertNull(parser.parse(bareCrl, "bare-crl.ovpn").profile)
+    }
 }

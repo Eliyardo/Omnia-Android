@@ -526,11 +526,7 @@ fun MainScreen(viewModel: MainViewModel) {
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = if (activeSessionIsTun) {
-                                "Server pushed no DNS. Using fallback resolver (1.1.1.1) inside the tunnel."
-                            } else {
-                                "Server pushed no DNS. Using fallback resolvers (1.1.1.1 / 8.8.8.8) inside the tunnel."
-                            },
+                            text = "Server pushed no DNS. Using fallback resolvers (8.8.8.8 / 8.8.4.4) inside the tunnel.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )

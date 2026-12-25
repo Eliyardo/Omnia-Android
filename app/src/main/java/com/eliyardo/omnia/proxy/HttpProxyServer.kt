@@ -15,7 +15,9 @@ import java.net.Socket
 import java.net.URI
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class HttpProxyServer(
     tunnelEngine: TunnelEngine,
@@ -37,6 +39,47 @@ class HttpProxyServer(
 ) {
     companion object {
         private const val MAX_HEADER_SIZE = 8192
+        private const val MAX_CHUNK_LINE_BYTES = 1024
+        private const val MAX_TRAILER_LINES = 32
+        private const val MAX_SINGLE_CHUNK_BYTES = 16 * 1024 * 1024
+        private val HEX_CHUNK_REGEX = Regex("^[0-9a-fA-F]+$")
+    }
+
+    internal data class PlainHttpRequestFraming(
+        val contentLength: Long? = null,
+        val isChunked: Boolean = false
+    )
+
+    internal fun parseRequestFraming(headerLines: List<String>): PlainHttpRequestFraming? {
+        var contentLength: Long? = null
+        var isChunked = false
+        for (i in 1 until headerLines.size) {
+            val line = headerLines[i]
+            if (line.isEmpty()) continue
+            val colon = line.indexOf(':')
+            if (colon <= 0) continue
+            val name = line.substring(0, colon).trim().lowercase(Locale.ROOT)
+            val value = line.substring(colon + 1).trim()
+            when (name) {
+                "content-length" -> {
+                    val parsed = if (value.isNotEmpty() && value.all { it in '0'..'9' }) {
+                        value.toLongOrNull()
+                    } else null
+                    if (parsed == null || parsed < 0L) return null
+                    if (contentLength != null && contentLength != parsed) return null
+                    contentLength = parsed
+                }
+                "transfer-encoding" -> {
+                    val coding = value.lowercase(Locale.ROOT)
+                    if (coding != "chunked") return null
+                    if (isChunked) return null
+                    isChunked = true
+                }
+            }
+        }
+        // RFC 9112 §6.3: reject conflicting Transfer-Encoding + Content-Length
+        if (isChunked && contentLength != null) return null
+        return PlainHttpRequestFraming(contentLength = contentLength, isChunked = isChunked)
     }
 
     override fun onConnectionLimitReached(clientSocket: Socket) {
@@ -257,6 +300,11 @@ class HttpProxyServer(
             return
         }
 
+        val framing = parseRequestFraming(headerLines) ?: run {
+            sendErrorResponse(clientOutput, 400, "Bad Request - invalid message framing")
+            return
+        }
+
         if (BuildConfig.DEBUG) Log.d(tag, "HTTP $method $host:$port")
 
         val resolvedHost = resolveTargetHost(host) ?: run {
@@ -299,7 +347,7 @@ class HttpProxyServer(
             return
         }
 
-        val rewrittenRequest = buildRewrittenPlainHttpRequest(method, path, headerLines)
+        val rewrittenRequest = buildRewrittenPlainHttpRequest(method, path, headerLines, targetHost = host, targetPort = port)
         val reqBytes = rewrittenRequest.toByteArray(Charsets.US_ASCII)
         var reqOff = 0
         val sendDeadlineNs = System.nanoTime() + CONNECT_TIMEOUT_MS * 1_000_000L
@@ -331,13 +379,214 @@ class HttpProxyServer(
         }
 
         clientSocket.soTimeout = RELAY_READ_TICK_MS
-        relayBidirectional(clientSocket, clientInput, clientOutput, connId, dataQueue, connectionClosed, sendReadySignal)
+        try {
+            relaySinglePlainHttpExchange(
+                clientInput = clientInput,
+                clientOutput = clientOutput,
+                framing = framing,
+                dataQueue = dataQueue,
+                connectionClosed = connectionClosed,
+                sendReadySignal = sendReadySignal,
+                isActiveServer = { running.get() },
+                idleTimeoutMs = RELAY_IDLE_TIMEOUT_MS,
+                sendFn = { buf, off, len -> tunnelEngine.sendData(connId, buf, off, len) },
+                shutdownWriteFn = { tunnelEngine.shutdownWrite(connId) },
+                ackFn = { len -> tunnelEngine.acknowledgeData(connId, len) },
+                abortCloseFn = {
+                    tunnelEngine.closeConnection(connId)
+                    try { clientSocket.close() } catch (_: Exception) {}
+                },
+                closeSocketFn = {
+                    try { clientSocket.close() } catch (_: Exception) {}
+                },
+                dispatcher = proxyDispatcher
+            )
+        } finally {
+            sendReadySignal.close()
+            tunnelEngine.closeConnection(connId)
+        }
+    }
+
+    internal suspend fun relaySinglePlainHttpExchange(
+        clientInput: InputStream,
+        clientOutput: OutputStream,
+        framing: PlainHttpRequestFraming,
+        dataQueue: RelayByteQueue,
+        connectionClosed: AtomicBoolean,
+        sendReadySignal: Channel<Unit>,
+        isActiveServer: () -> Boolean,
+        idleTimeoutMs: Long,
+        sendFn: (ByteArray, Int, Int) -> Int,
+        shutdownWriteFn: () -> Unit,
+        ackFn: (Int) -> Unit,
+        abortCloseFn: () -> Unit,
+        closeSocketFn: () -> Unit,
+        dispatcher: CoroutineDispatcher
+    ) {
+        val idleTimeoutNs = idleTimeoutMs.coerceAtMost(Long.MAX_VALUE / 1_000_000L) * 1_000_000L
+        val lastActivityTimeNs = AtomicLong(System.nanoTime())
+        try {
+            coroutineScope {
+                val requestBodyJob = launch(dispatcher) {
+                    val ok = forwardSingleHttpRequestBody(
+                        clientInput = clientInput,
+                        framing = framing,
+                        sendFn = sendFn,
+                        sendReadySignal = sendReadySignal,
+                        connectionClosed = connectionClosed,
+                        isActiveServer = isActiveServer,
+                        idleTimeoutNs = idleTimeoutNs,
+                        lastActivityTimeNs = lastActivityTimeNs
+                    )
+                    if (!ok) {
+                        connectionClosed.set(true)
+                        dataQueue.closeAndDrain()
+                        abortCloseFn()
+                    } else if (!connectionClosed.get() && isActiveServer()) {
+                        // Never read or forward a pipelined/reused second request to the first origin
+                        shutdownWriteFn()
+                    }
+                }
+
+                val responseJob = launch(dispatcher) {
+                    try {
+                        dataQueue.consumeEach { data ->
+                            clientOutput.write(data)
+                            clientOutput.flush()
+                            lastActivityTimeNs.set(System.nanoTime())
+                            ackFn(data.size)
+                        }
+                    } catch (_: IOException) {
+                        // Client disconnected
+                    } finally {
+                        connectionClosed.set(true)
+                        closeSocketFn()
+                    }
+                }
+
+                responseJob.join()
+                requestBodyJob.cancel()
+            }
+        } catch (e: Exception) {
+            Log.d(tag, "Plain HTTP exchange ended: ${e.message}")
+        } finally {
+            dataQueue.closeAndDrain()
+        }
+    }
+
+    internal suspend fun forwardSingleHttpRequestBody(
+        clientInput: InputStream,
+        framing: PlainHttpRequestFraming,
+        sendFn: (ByteArray, Int, Int) -> Int,
+        sendReadySignal: Channel<Unit>,
+        connectionClosed: AtomicBoolean,
+        isActiveServer: () -> Boolean,
+        idleTimeoutNs: Long = TimeUnit.MILLISECONDS.toNanos(RELAY_IDLE_TIMEOUT_MS),
+        lastActivityTimeNs: AtomicLong = AtomicLong(System.nanoTime())
+    ): Boolean {
+        suspend fun sendAll(buf: ByteArray, length: Int): Boolean {
+            var off = 0
+            while (off < length && !connectionClosed.get() && isActiveServer()) {
+                val sent = sendFn(buf, off, length - off)
+                when {
+                    sent > 0 -> {
+                        off += sent
+                        lastActivityTimeNs.set(System.nanoTime())
+                    }
+                    sent == 0 -> {
+                        if (System.nanoTime() - lastActivityTimeNs.get() > idleTimeoutNs) return false
+                        withTimeoutOrNull(SEND_BACKPRESSURE_WAIT_MS) { sendReadySignal.receive() }
+                    }
+                    else -> return false
+                }
+            }
+            return off == length
+        }
+
+        fun readAsciiLine(): String? {
+            val sb = StringBuilder()
+            while (sb.length < MAX_CHUNK_LINE_BYTES) {
+                val b = clientInput.read()
+                if (b < 0) return null
+                lastActivityTimeNs.set(System.nanoTime())
+                if (b == '\n'.code) {
+                    if (sb.isEmpty() || sb[sb.length - 1] != '\r') return null
+                    sb.setLength(sb.length - 1)
+                    return sb.toString()
+                }
+                sb.append(b.toChar())
+            }
+            return null
+        }
+
+        return try {
+            when {
+                framing.isChunked -> {
+                    val buf = ByteArray(BUFFER_SIZE)
+                    while (!connectionClosed.get() && isActiveServer()) {
+                        val sizeLine = readAsciiLine() ?: return false
+                        val sizeToken = sizeLine.substringBefore(';').trim()
+                        if (!HEX_CHUNK_REGEX.matches(sizeToken)) return false
+                        val chunkSize = sizeToken.toLongOrNull(16)?.takeIf { it in 0L..MAX_SINGLE_CHUNK_BYTES.toLong() }?.toInt()
+                            ?: return false
+                        if (chunkSize == 0) {
+                            // Consume optional trailer lines without forwarding arbitrary headers
+                            var trailers = 0
+                            while (trailers < MAX_TRAILER_LINES) {
+                                val t = readAsciiLine() ?: return false
+                                if (t.isEmpty()) {
+                                    val endBytes = "0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+                                    return sendAll(endBytes, endBytes.size)
+                                }
+                                trailers++
+                            }
+                            return false
+                        }
+                        val headerBytes = "$sizeToken\r\n".toByteArray(Charsets.US_ASCII)
+                        if (!sendAll(headerBytes, headerBytes.size)) return false
+                        var rem = chunkSize
+                        while (rem > 0 && !connectionClosed.get() && isActiveServer()) {
+                            val n = clientInput.read(buf, 0, minOf(buf.size, rem))
+                            if (n <= 0) return false
+                            lastActivityTimeNs.set(System.nanoTime())
+                            if (!sendAll(buf, n)) return false
+                            rem -= n
+                        }
+                        if (rem > 0) return false
+                        val r = clientInput.read()
+                        val lf = clientInput.read()
+                        if (r != '\r'.code || lf != '\n'.code) return false
+                        val crlf = "\r\n".toByteArray(Charsets.US_ASCII)
+                        if (!sendAll(crlf, crlf.size)) return false
+                    }
+                    false
+                }
+                framing.contentLength != null && framing.contentLength > 0L -> {
+                    val buf = ByteArray(BUFFER_SIZE)
+                    var rem = framing.contentLength
+                    while (rem > 0L && !connectionClosed.get() && isActiveServer()) {
+                        val toRead = minOf(buf.size.toLong(), rem).toInt()
+                        val n = clientInput.read(buf, 0, toRead)
+                        if (n <= 0) return false
+                        lastActivityTimeNs.set(System.nanoTime())
+                        if (!sendAll(buf, n)) return false
+                        rem -= n.toLong()
+                    }
+                    rem == 0L
+                }
+                else -> true
+            }
+        } catch (_: IOException) {
+            false
+        }
     }
 
     internal fun buildRewrittenPlainHttpRequest(
         method: String,
         path: String,
-        headerLines: List<String>
+        headerLines: List<String>,
+        targetHost: String? = null,
+        targetPort: Int = 80
     ): String {
         val rawVersion = headerLines.firstOrNull()?.split(" ")?.getOrNull(2)?.trim()
         val version = if (rawVersion == "HTTP/1.0" || rawVersion == "HTTP/1.1") rawVersion else "HTTP/1.1"
@@ -358,6 +607,13 @@ class HttpProxyServer(
         val rewrittenRequest = StringBuilder()
         rewrittenRequest.append("$method $cleanPath $version\r\n")
 
+        if (targetHost != null) {
+            val safeHost = targetHost.replace('\r', ' ').replace('\n', ' ').trim()
+            val hostValue = if (targetPort == 80) safeHost else "$safeHost:$targetPort"
+            rewrittenRequest.append("Host: $hostValue\r\n")
+        }
+
+        var emittedContentLength = false
         for (i in 1 until headerLines.size) {
             val line = headerLines[i]
             if (line.isEmpty()) continue
@@ -365,6 +621,11 @@ class HttpProxyServer(
             if (line.contains('\r') || line.contains('\n')) continue
             if (line.startsWith("Proxy-", ignoreCase = true)) continue
             val headerName = line.substringBefore(':').trim().lowercase(Locale.ROOT)
+            if (targetHost != null && headerName == "host") continue
+            if (headerName == "content-length") {
+                if (emittedContentLength) continue
+                emittedContentLength = true
+            }
             if (headerName in dynamicHopByHop && headerName != "transfer-encoding") continue
             rewrittenRequest.append("$line\r\n")
         }

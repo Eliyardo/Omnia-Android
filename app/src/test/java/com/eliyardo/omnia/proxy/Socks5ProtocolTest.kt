@@ -179,4 +179,36 @@ class Socks5ProtocolTest {
         val truncated = byteArrayOf(0x05)
         assertNull(server.readRequest(ByteArrayInputStream(truncated)))
     }
+
+    @Test
+    fun testDeadlineInputStreamEnforcesOverallHandshakeDeadline() {
+        val slowBytes = ByteArray(10) { 0x05 }
+        val slowStream = object : java.io.InputStream() {
+            var idx = 0
+            override fun read(): Int {
+                if (idx >= slowBytes.size) return -1
+                Thread.sleep(40)
+                return slowBytes[idx++].toInt() and 0xFF
+            }
+        }
+        val deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(110)
+        val wrapped = Socks5Server.DeadlineInputStream(slowStream, deadlineNs)
+        var threwTimeout = false
+        try {
+            repeat(10) {
+                assertTrue(wrapped.read() >= 0)
+            }
+        } catch (_: java.net.SocketTimeoutException) {
+            threwTimeout = true
+        }
+        assertTrue("Overall handshake deadline must fire across slow dripped reads", threwTimeout)
+    }
+
+    @Test
+    fun testUdpAssociationCapAndDedicatedPoolHeadroom() {
+        assertTrue(Socks5Server.MAX_CONCURRENT_UDP_ASSOCIATIONS in 1..16)
+        assertTrue(
+            ProxyServerBase.POOL_THREADS >= ProxyServerBase.MAX_CONCURRENT_CONNECTIONS * 2 + 10
+        )
+    }
 }

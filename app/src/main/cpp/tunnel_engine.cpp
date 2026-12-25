@@ -616,7 +616,12 @@ int TunnelEngine::connect(const std::string& profile, const std::string& usernam
         clientFd = tunFd[0];
 
         /* Start lwIP on tunFd[1] */
-        startLwip();
+        if (!startLwip()) {
+            if (tunFd[0] >= 0) { close(tunFd[0]); tunFd[0] = -1; }
+            if (tunFd[1] >= 0) { close(tunFd[1]); tunFd[1] = -1; }
+            running.store(false);
+            return -1;
+        }
     }
 
     /* Launch OpenVPN 3 Core client on clientFd */
@@ -816,8 +821,8 @@ void TunnelEngine::setCustomDns(const std::string& dns1, const std::string& dns2
             d1 = customDns1;
             d2 = customDns2; // Do not silently mix user's custom DNS1 with server-pushed or public DNS2
         } else {
-            d1 = lastPushedDns.size() > 0 ? lastPushedDns[0] : "1.1.1.1";
-            d2 = lastPushedDns.size() > 1 ? lastPushedDns[1] : (lastPushedDns.empty() ? "8.8.8.8" : "");
+            d1 = lastPushedDns.size() > 0 ? lastPushedDns[0] : "8.8.8.8";
+            d2 = lastPushedDns.size() > 1 ? lastPushedDns[1] : (lastPushedDns.empty() ? "8.8.4.4" : "");
         }
     }
 
@@ -843,8 +848,8 @@ void TunnelEngine::onTunnelEstablished(const std::string& ip, int prefix, const 
             dns1 = customDns1;
             dns2 = customDns2; // Keep user's explicit DNS selection pure
         } else {
-            dns1 = dns.size() > 0 ? dns[0] : "1.1.1.1";
-            dns2 = dns.size() > 1 ? dns[1] : (dns.empty() ? "8.8.8.8" : "");
+            dns1 = dns.size() > 0 ? dns[0] : "8.8.8.8";
+            dns2 = dns.size() > 1 ? dns[1] : (dns.empty() ? "8.8.4.4" : "");
         }
         usedFallback = customDns1.empty() && dns.empty();
     }
@@ -856,7 +861,7 @@ void TunnelEngine::onTunnelEstablished(const std::string& ip, int prefix, const 
     callbacks.serverDnsPushed(dns);
 
     if (usedFallback) {
-        callbacks.log(2, "Server pushed no DNS and custom DNS is off; using fallback 1.1.1.1 / 8.8.8.8");
+        callbacks.log(2, "Server pushed no DNS and custom DNS is off; using fallback 8.8.8.8 / 8.8.4.4");
     }
     callbacks.log(3, "Tunnel interface configured: IP=%s/%d GW=%s MTU=%d DNS=%s,%s",
                   actualIp.c_str(), actualPrefix, actualGw.c_str(), actualMtu, dns1.c_str(), dns2.c_str());
@@ -1724,25 +1729,28 @@ void TunnelEngine::onLwipError(int connId, const std::string& error) {
     }
 }
 
-void TunnelEngine::startLwip() {
+bool TunnelEngine::startLwip() {
     lwipTunnel = std::make_unique<LwipTunnel>(this);
     if (!lwipTunnel->init(tunFd[1])) {
         LOGE("Failed to initialize lwIP");
+        lwipTunnel->shutdown();
+        lwipTunnel.reset();
         callbacks.stateChanged(4, "TUN_SETUP_FAILED", "Failed to initialize network stack");
-        return;
+        return false;
     }
 
     /* Initial default configuration */
     std::string d1, d2;
     {
         std::lock_guard<std::mutex> lock(dnsMutex);
-        d1 = !customDns1.empty() ? customDns1 : "1.1.1.1";
-        d2 = !customDns2.empty() ? customDns2 : "8.8.8.8";
+        d1 = !customDns1.empty() ? customDns1 : "8.8.8.8";
+        d2 = !customDns2.empty() ? customDns2 : (customDns1.empty() ? "8.8.4.4" : "");
     }
     lwipTunnel->configure("10.8.0.2", 24, "10.8.0.1", d1, d2, 1500);
 
     /* Start lwIP event loop thread */
     lwipThread = std::thread(&TunnelEngine::lwipEventLoop, this);
+    return true;
 }
 
 void TunnelEngine::stopLwip() {

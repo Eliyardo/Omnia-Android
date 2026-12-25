@@ -147,7 +147,7 @@ fun SettingsDnsSection(
                         }
                     },
                     label = { Text("Primary DNS") },
-                    placeholder = { Text("1.1.1.1, tcp://1.1.1.1, dot://host, https://...") },
+                    placeholder = { Text("8.8.8.8, tcp://8.8.8.8, dot://host, https://...") },
                     isError = primaryError,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),

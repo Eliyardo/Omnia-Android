@@ -802,7 +802,8 @@ private fun readFully(input: InputStream, target: ByteArray, length: Int): Boole
 class TunnelDnsResolver(
     private val config: DnsConfig,
     private val transport: TunnelDnsTransport,
-    private val timeoutMs: Int = DEFAULT_TIMEOUT_MS
+    private val timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+    private val endpointRouteGuard: ((hostname: String, connectIp: String) -> Boolean)? = null
 ) {
     companion object {
         private const val TAG = "TunnelDnsResolver"
@@ -879,6 +880,21 @@ class TunnelDnsResolver(
 
     fun cancel() {
         transport.cancelAll()
+    }
+
+    /**
+     * Proactively resolves any hostname-based DoH/DoT endpoints via the bootstrap transport
+     * and notifies [endpointRouteGuard] so split-route TUN mode can install /32 routes before queries arrive.
+     */
+    fun warmBootstrap() {
+        val guard = endpointRouteGuard ?: return
+        val endpoints = listOfNotNull(config.primary, config.secondary)
+        for (ep in endpoints) {
+            if ((ep.protocol == DnsProtocol.DOH || ep.protocol == DnsProtocol.DOT) && !ep.isIpLiteral) {
+                val ip = resolveConnectIp(ep) ?: continue
+                guard(ep.host, ip)
+            }
+        }
     }
 
     /**
@@ -1059,6 +1075,9 @@ class TunnelDnsResolver(
         expectedQclass: Int?
     ): ByteArray? {
         val connectIp = resolveConnectIp(endpoint) ?: return null
+        if (!endpoint.isIpLiteral && endpointRouteGuard != null && !endpointRouteGuard.invoke(endpoint.host, connectIp)) {
+            return null
+        }
         val expectedTxId = if (queryWire.size >= 2) {
             ((queryWire[0].toInt() and 0xFF) shl 8) or (queryWire[1].toInt() and 0xFF)
         } else null
@@ -1086,6 +1105,9 @@ class TunnelDnsResolver(
         expectedQclass: Int?
     ): ByteArray? {
         val connectIp = resolveConnectIp(endpoint) ?: return null
+        if (!endpoint.isIpLiteral && endpointRouteGuard != null && !endpointRouteGuard.invoke(endpoint.host, connectIp)) {
+            return null
+        }
         val hostHeader = buildHostHeader(endpoint)
         val requestHeader = buildString {
             append("POST ").append(endpoint.path).append(" HTTP/1.1\r\n")

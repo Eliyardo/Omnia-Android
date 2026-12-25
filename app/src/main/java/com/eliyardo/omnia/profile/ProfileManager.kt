@@ -34,7 +34,7 @@ class ProfileManager(private val context: Context) {
         private val INLINE_CLOSE_TAG_REGEX = Regex("^<\\s*/\\s*([a-z0-9-]+)\\s*>$")
         private val NON_AUTH_INLINE_TAGS = setOf(
             "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2",
-            "dh", "extra-certs", "pkcs12", "secret", "http-proxy-user-pass"
+            "dh", "extra-certs", "pkcs12", "secret", "crl-verify", "http-proxy-user-pass"
         )
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val VALID_HOST_REGEX = Regex("^[a-zA-Z0-9._:\\[\\]-]+$")

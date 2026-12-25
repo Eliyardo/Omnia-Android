@@ -30,8 +30,9 @@ class VpnRoutePolicyTest {
         )
 
         assertTrue(plan.usedFallbackDns)
-        assertEquals(listOf("1.1.1.1"), plan.dnsServers)
-        assertTrue(plan.routes.contains(VpnRoutePolicy.RouteEntry("1.1.1.1", 32)))
+        assertEquals(listOf("8.8.8.8", "8.8.4.4"), plan.dnsServers)
+        assertTrue(plan.routes.contains(VpnRoutePolicy.RouteEntry("8.8.8.8", 32)))
+        assertTrue(plan.routes.contains(VpnRoutePolicy.RouteEntry("8.8.4.4", 32)))
         assertFalse(plan.routes.contains(VpnRoutePolicy.RouteEntry("0.0.0.0", 0)))
         assertTrue(plan.isIpv6Blackhole)
         assertTrue(plan.routes.contains(VpnRoutePolicy.RouteEntry("::", 0)))
@@ -166,7 +167,9 @@ class VpnRoutePolicyTest {
             appPackageName = "com.eliyardo.omnia"
         )
         assertTrue(fallbackPlan.usedFallbackDns)
-        assertEquals(listOf("1.1.1.1"), fallbackPlan.dnsServers)
+        assertEquals(listOf("8.8.8.8", "8.8.4.4"), fallbackPlan.dnsServers)
+        assertTrue(fallbackPlan.routes.contains(VpnRoutePolicy.RouteEntry("8.8.8.8", 32)))
+        assertTrue(fallbackPlan.routes.contains(VpnRoutePolicy.RouteEntry("8.8.4.4", 32)))
 
         val plan = VpnRoutePolicy.computePlan(
             assignedIp = "10.8.0.2",
@@ -202,5 +205,66 @@ class VpnRoutePolicyTest {
         assertFalse(plan.excludedRoutes.any { it.address == VpnRoutePolicy.TUN_DNS_INTERCEPT_IP })
         assertFalse(plan.excludedRoutes.any { it.address == "9.9.9.9" })
         assertTrue(plan.excludedRoutes.contains(VpnRoutePolicy.RouteEntry("192.168.10.0", 24)))
+    }
+
+    @Test
+    fun splitRoutes_withHostnameDoh_guardsUnroutedIpAndPinsResolvedHostIp() {
+        val initialPlan = VpnRoutePolicy.computePlan(
+            assignedIp = "10.8.0.2",
+            prefix = 24,
+            assignedIpv6 = null,
+            ipv6Prefix = 0,
+            ipv6Enabled = false,
+            pushedDns = listOf("10.8.0.1"),
+            pushedRoutes = listOf("10.20.0.0/16"),
+            rerouteGwIpv4 = false,
+            excludedRoutes = emptyList(),
+            bypassLanTun = false,
+            localSubnets = emptyList(),
+            customDnsInterceptActive = true,
+            customDnsUpstreamIps = emptyList(),
+            resolvedCustomDnsHostIps = emptyList(),
+            splitTunnelEnabled = false,
+            splitTunnelMode = AppSettings.SPLIT_TUNNEL_ALLOWLIST,
+            splitTunnelApps = emptySet(),
+            appPackageName = "com.eliyardo.omnia"
+        )
+        // Before resolving dns.quad9.net -> 9.9.9.9, 9.9.9.9 is NOT covered by split routes
+        assertFalse(VpnRoutePolicy.isIpv4CoveredByRoutes("9.9.9.9", initialPlan.routes, initialPlan.excludedRoutes))
+        assertTrue(VpnRoutePolicy.isIpv4CoveredByRoutes("10.20.1.5", initialPlan.routes, initialPlan.excludedRoutes))
+
+        // After resolving and rebuilding with resolvedCustomDnsHostIps, /32 is added and protected from exclusions
+        val rebuiltPlan = VpnRoutePolicy.computePlan(
+            assignedIp = "10.8.0.2",
+            prefix = 24,
+            assignedIpv6 = null,
+            ipv6Prefix = 0,
+            ipv6Enabled = false,
+            pushedDns = listOf("10.8.0.1"),
+            pushedRoutes = listOf("10.20.0.0/16"),
+            rerouteGwIpv4 = false,
+            excludedRoutes = listOf("9.9.9.9/32"),
+            bypassLanTun = false,
+            localSubnets = emptyList(),
+            customDnsInterceptActive = true,
+            customDnsUpstreamIps = emptyList(),
+            resolvedCustomDnsHostIps = listOf("9.9.9.9"),
+            splitTunnelEnabled = false,
+            splitTunnelMode = AppSettings.SPLIT_TUNNEL_ALLOWLIST,
+            splitTunnelApps = emptySet(),
+            appPackageName = "com.eliyardo.omnia"
+        )
+        assertTrue(rebuiltPlan.routes.contains(VpnRoutePolicy.RouteEntry("9.9.9.9", 32)))
+        assertFalse(rebuiltPlan.excludedRoutes.any { it.address == "9.9.9.9" })
+        assertTrue(VpnRoutePolicy.isIpv4CoveredByRoutes("9.9.9.9", rebuiltPlan.routes, rebuiltPlan.excludedRoutes))
+
+        // Excluded route with equal or more specific prefix must fail the coverage check
+        assertFalse(
+            VpnRoutePolicy.isIpv4CoveredByRoutes(
+                "192.168.1.5",
+                listOf(VpnRoutePolicy.RouteEntry("0.0.0.0", 0)),
+                listOf(VpnRoutePolicy.RouteEntry("192.168.1.0", 24))
+            )
+        )
     }
 }

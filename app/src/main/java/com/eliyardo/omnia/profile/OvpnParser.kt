@@ -7,7 +7,7 @@ class OvpnParser {
     companion object {
         private val INLINE_TAGS = setOf(
             "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2",
-            "dh", "extra-certs", "pkcs12", "secret", "http-proxy-user-pass",
+            "dh", "extra-certs", "pkcs12", "secret", "crl-verify", "http-proxy-user-pass",
             "auth-user-pass"
         )
 
@@ -17,7 +17,7 @@ class OvpnParser {
             "auth-user-pass-verify", "tls-verify", "script-security",
             "plugin", "socks-proxy", "socks-proxy-retry", "http-proxy",
             "http-proxy-user-pass", "iproute", "ifconfig-pool-persist",
-            "config", "crl-verify", "setenv", "setenv-safe", "management",
+            "config", "setenv", "setenv-safe", "management",
             "log", "log-append", "status", "writepid", "dns-updown",
             "tls-crypt-v2-verify"
         )
@@ -64,6 +64,8 @@ class OvpnParser {
         var connectionBlockIndex = 0
         var hasCaContent = false
         var hasPkcs12Content = false
+        var hasCrlVerify = false
+        var hasCrlVerifyContent = false
         var currentInlineTag = ""
         val caContentBuilder = StringBuilder()
 
@@ -98,6 +100,7 @@ class OvpnParser {
                             caContentBuilder.clear()
                         }
                         "pkcs12" -> hasPkcs12 = true
+                        "crl-verify" -> hasCrlVerify = true
                         "cert" -> hasCert = true
                         "key" -> hasKey = true
                         "tls-auth" -> hasTlsAuth = true
@@ -139,6 +142,8 @@ class OvpnParser {
                     caContentBuilder.append(trimmed).append("\n")
                 } else if (currentInlineTag == "pkcs12" && trimmed.isNotEmpty()) {
                     hasPkcs12Content = true
+                } else if (currentInlineTag == "crl-verify" && trimmed.isNotEmpty()) {
+                    hasCrlVerifyContent = true
                 } else if (currentInlineTag == "key" &&
                     !trimmed.startsWith("#") &&
                     !trimmed.startsWith(";") &&
@@ -223,6 +228,13 @@ class OvpnParser {
                         }
                     }
                 }
+                "crl-verify" -> {
+                    if (parts.size >= 2) {
+                        errors.add("Referenced external CRL file '${parts[1]}' cannot be read on Android; embed the CRL inline using <crl-verify>...</crl-verify>")
+                    } else {
+                        errors.add("Directive 'crl-verify' requires an inline <crl-verify>...</crl-verify> block on Android")
+                    }
+                }
                 "cert" -> {
                     if (parts.size >= 2) {
                         hasCert = true
@@ -296,6 +308,9 @@ class OvpnParser {
             errors.add("Embedded <ca> block is empty - server certificate cannot be verified")
         } else if (hasPkcs12 && !hasPkcs12Content && !hasCaContent) {
             errors.add("Embedded <pkcs12> block is empty")
+        }
+        if (hasCrlVerify && !hasCrlVerifyContent) {
+            errors.add("Embedded <crl-verify> block is empty - CRL cannot be enforced")
         }
 
         if (remotePort !in 1..65535) {

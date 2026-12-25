@@ -39,7 +39,7 @@ typedef uintptr_t mem_ptr_t;
 /* Diagnostics */
 #include <android/log.h>
 #define LWIP_PLATFORM_DIAG(x) do { __android_log_print(ANDROID_LOG_DEBUG, "lwIP", "%s", (x)); } while(0)
-#define LWIP_PLATFORM_ASSERT(x) do { __android_log_print(ANDROID_LOG_ERROR, "lwIP", "Assert: %s", (x)); } while(0)
+#define LWIP_PLATFORM_ASSERT(x) do { __android_log_print(ANDROID_LOG_ERROR, "lwIP", "Assert: %s", (x)); abort(); } while(0)
 
 /* Packing */
 #define PACK_STRUCT_FIELD(x) x

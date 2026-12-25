@@ -113,8 +113,9 @@ Omnia-Android provides two independent networking modes:
 ### 4.5. Proxy Slot Exhaustion & Slowloris DoS
 - **Threat**: Attackers or rogue local apps opening connections and holding them open indefinitely without authenticating.
 - **Mitigation**:
-  - Pre-authentication timeout is strictly enforced at 5,000 ms.
-  - Concurrent connections capped at 64.
+  - Pre-authentication timeout is strictly enforced as a single overall 5,000 ms monotonic deadline across both HTTP CONNECT (`readHttpHeaders`) and SOCKS5 (`DeadlineInputStream` covering greeting, auth, and request).
+  - Concurrent connections capped at 64; SOCKS5 UDP ASSOCIATE capped at 16 and executed on the proxy's own `proxyDispatcher` (preventing starvation of `Dispatchers.IO`).
+  - Plain HTTP single-request isolation: only request #1's declared body (`Content-Length` or `chunked`) is forwarded before half-closing upstream (`shutdownWrite`), and `Host` is derived from the request URI so pipelined/reused requests cannot reach the wrong origin with another host's headers.
   - Relay idle timeout enforced at 15 minutes.
   - In SOCKS5 UDP associate mode, client UDP endpoint is locked via atomic `compareAndSet` on the first datagram, preventing local port hijacking.
 
@@ -123,7 +124,8 @@ Omnia-Android provides two independent networking modes:
 - **Mitigation**:
   - Custom DNS (Plain UDP/TCP, DoT, DoH) routes strictly through the tunnel in both Proxy Mode (`ProxyEngineTransport`) and TUN Mode (unprotected sockets + `198.18.0.53/32` C++ interception shim).
   - DoH/DoT domain names are never passed to Android's system resolver (`InetAddress.getByName`); bootstrapping uses OpenVPN server-pushed DNS strictly inside the tunnel or a user-specified plain UDP/TCP IP override, and TLS enforces SNI + `HTTPS` hostname verification.
-  - Enforced fallback DNS resolver (`1.1.1.1`) if a TUN profile specifies no DNS and custom DNS is off.
+  - In split-route TUN Mode (no `0.0.0.0/0` route), `TunnelDnsResolver`'s `endpointRouteGuard` blocks unprotected DoH/DoT sockets to any resolved IP not yet covered by `tun0` routes (accounting for equal/more-specific exclusions), records the IP in `resolvedCustomDnsHostIps`, and triggers a `/32` route rebuild (protected from server-pushed `excludedRoutes`) before retrying.
+  - Enforced fallback DNS resolvers (`8.8.8.8` / `8.8.4.4`) if a profile specifies no DNS and custom DNS is off.
   - Seamless interface handover: the replacement VPN interface is established before closing the old interface, eliminating kill-switch gap windows while the service is running. *(Because `ProxyVpnService` returns `START_NOT_STICKY`, use Android Always-on VPN + lockdown mode for OS-enforced persistence across process death — `ProxyVpnService` handles `VpnService.SERVICE_INTERFACE` directly in TUN mode when a certificate-only profile or Keystore-saved credentials are available, and notifies the user if interactive auth/MFA is required. Note: Direct Boot pre-unlock startup is not supported because profiles and credentials reside in credential-encrypted storage, so Always-on activates after the first unlock following reboot.)*
 
 ### 4.7. Native Memory Corruption

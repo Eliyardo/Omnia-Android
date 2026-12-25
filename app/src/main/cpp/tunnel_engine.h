@@ -242,7 +242,7 @@ private:
     void statsLoop();
 
     void lwipEventLoop();
-    void startLwip();
+    bool startLwip();
     void stopLwip();
 };
 

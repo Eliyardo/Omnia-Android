@@ -5,6 +5,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+### Security, Correctness & Robustness (Post-v1.4.1 Review Fixes)
+- **Split-Route Hostname DoH/DoT Leak Fix**: Added `VpnRoutePolicy.isIpv4CoveredByRoutes()`, `resolvedCustomDnsHostIps` `/32` host routing/exclusion protection, `TunnelDnsResolver.endpointRouteGuard` + `warmBootstrap()`, and automatic `tun0` rebuild in `ProxyVpnService` so unprotected DoH/DoT sockets never connect outside `tun0` when the server pushes split routes without `redirect-gateway`.
+- **Fallback DNS Update**: Changed fallback DNS resolvers when a server pushes no DNS (and custom DNS is off) from `1.1.1.1` / `8.8.8.8` to `8.8.8.8` / `8.8.4.4` across both TUN Mode (`VpnRoutePolicy`) and Proxy Mode (`tunnel_engine.cpp`) and updated UI banner and `THREAT_MODEL.md`.
+- **SOCKS5 Dispatcher & Handshake Deadline**: Moved `Socks5Server.handleUdpAssociate` blocking loops and async UDP DNS lookups off shared `Dispatchers.IO` onto `proxyDispatcher` (with `MAX_CONCURRENT_UDP_ASSOCIATIONS = 16` and `POOL_THREADS` headroom); added `DeadlineInputStream` enforcing a single overall 5-second monotonic deadline across greeting, auth, and request.
+- **Plain HTTP Single-Request Isolation & Host Normalization**: Added `parseRequestFraming()`, `forwardSingleHttpRequestBody()` (`Content-Length` / `chunked`), and `relaySinglePlainHttpExchange()` in `HttpProxyServer` so pipelined/reused subsequent requests are never relayed raw to the first origin, and derived the outgoing `Host` header from the request URI.
+- **JNI UTF-8, `startLwip()`, lwIP Assert & `<crl-verify>`**: Switched `TunnelEngine.nativeConnect` profile and credential/challenge parameters to standard UTF-8 `ByteArray`s (fixing 4-byte emoji/supplementary Unicode corruption and zeroing buffers on both Kotlin and C++ sides); made `TunnelEngine::startLwip()` return `bool` and abort `connect()` cleanly on failure; added `abort()` to `LWIP_PLATFORM_ASSERT` and enabled `LWIP_NOASSERT 0` across both Debug and Release builds to fail closed on violated invariants; added inline `<crl-verify>` support in `OvpnParser` and `ProfileManager` and rejected external/empty `crl-verify` as import errors.
+
+---
+
 ## [1.4.1] - 2026-12-23
 
 ### Security, Reliability & Correctness Hardening

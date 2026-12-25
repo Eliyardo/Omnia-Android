@@ -25,6 +25,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -65,10 +66,43 @@ class Socks5Server(
         private const val REPLY_COMMAND_NOT_SUPPORTED: Byte = 0x07
         private const val REPLY_ADDR_TYPE_NOT_SUPPORTED: Byte = 0x08
         private const val MAX_CONCURRENT_UDP_DNS = 8
+        const val MAX_CONCURRENT_UDP_ASSOCIATIONS = 16
     }
 
-    // Shared across all UDP ASSOCIATE sessions so 64 associations cannot exhaust Dispatchers.IO
+    // Shared across all UDP ASSOCIATE sessions so concurrent DNS lookups cannot starve workers
     private val sharedUdpDnsSemaphore = Semaphore(MAX_CONCURRENT_UDP_DNS)
+    private val activeUdpAssociations = AtomicInteger(0)
+
+    /**
+     * Enforces one overall monotonic deadline across the entire SOCKS5 handshake
+     * (greeting, RFC 1929 auth, and request) rather than resetting soTimeout on every read.
+     */
+    internal class DeadlineInputStream(
+        private val delegate: InputStream,
+        private val deadlineNs: Long,
+        private val socket: Socket? = null
+    ) : InputStream() {
+        private fun applyRemainingTimeout() {
+            val remNs = deadlineNs - System.nanoTime()
+            if (remNs <= 0L) throw SocketTimeoutException("SOCKS5 handshake deadline exceeded")
+            if (socket != null) {
+                val remMs = ((remNs + 999_999L) / 1_000_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                socket.soTimeout = remMs
+            }
+        }
+
+        override fun read(): Int {
+            applyRemainingTimeout()
+            return delegate.read()
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            applyRemainingTimeout()
+            return delegate.read(b, off, len)
+        }
+
+        override fun available(): Int = delegate.available()
+    }
 
     override fun onConnectionLimitReached(clientSocket: Socket) {
         try {
@@ -80,24 +114,33 @@ class Socks5Server(
     }
 
     override suspend fun handleClient(clientSocket: Socket) = withContext(proxyDispatcher) {
-        // Enforce short pre-authentication timeout to prevent slot exhaustion
+        // Enforce a single overall pre-authentication deadline to prevent slow-drip slot exhaustion
         clientSocket.soTimeout = PRE_AUTH_TIMEOUT_MS
-        val input = clientSocket.getInputStream()
+        val rawInput = clientSocket.getInputStream()
+        val handshakeDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PRE_AUTH_TIMEOUT_MS.toLong())
+        val handshakeInput = DeadlineInputStream(rawInput, handshakeDeadlineNs, clientSocket)
         val output = clientSocket.getOutputStream()
 
-        // Step 1: Authentication negotiation
-        if (!handleAuth(input, output)) return@withContext
+        val request = try {
+            // Step 1: Authentication negotiation
+            if (!handleAuth(handshakeInput, output)) return@withContext
 
-        // Step 2: Read request
-        val request = readRequest(input) ?: run {
-            sendReply(output, REPLY_GENERAL_FAILURE)
+            // Step 2: Read request
+            readRequest(handshakeInput) ?: run {
+                sendReply(output, REPLY_GENERAL_FAILURE)
+                return@withContext
+            }
+        } catch (_: SocketTimeoutException) {
+            Log.d(tag, "SOCKS5 handshake deadline exceeded")
+            return@withContext
+        } catch (_: IOException) {
             return@withContext
         }
 
         // Step 3: Handle command
         when (request.command) {
-            CMD_CONNECT -> handleConnect(clientSocket, input, output, request)
-            CMD_UDP_ASSOCIATE -> handleUdpAssociate(clientSocket, input, output, request)
+            CMD_CONNECT -> handleConnect(clientSocket, rawInput, output, request)
+            CMD_UDP_ASSOCIATE -> handleUdpAssociate(clientSocket, rawInput, output, request)
             CMD_BIND -> {
                 Log.d(tag, "BIND not supported")
                 sendReply(output, REPLY_COMMAND_NOT_SUPPORTED)
@@ -298,7 +341,14 @@ class Socks5Server(
         clientInput: InputStream,
         clientOutput: OutputStream,
         request: Socks5Request
-    ) = withContext(Dispatchers.IO) {
+    ) = withContext(proxyDispatcher) {
+        if (activeUdpAssociations.incrementAndGet() > MAX_CONCURRENT_UDP_ASSOCIATIONS) {
+            activeUdpAssociations.decrementAndGet()
+            Log.w(tag, "UDP ASSOCIATE limit ($MAX_CONCURRENT_UDP_ASSOCIATIONS) reached; rejecting")
+            sendReply(clientOutput, REPLY_GENERAL_FAILURE)
+            return@withContext
+        }
+        try {
         Log.d(tag, "UDP ASSOCIATE requested from ${clientSocket.inetAddress?.hostAddress ?: "?"}:${clientSocket.port}")
 
         val expectedClientPort = request.destPort.takeIf { it > 0 }
@@ -388,7 +438,7 @@ class Socks5Server(
 
         try {
             coroutineScope {
-                val udpOutJob = launch(Dispatchers.IO) {
+                val udpOutJob = launch(proxyDispatcher) {
                     for (pkt in udpOutboundQueue) {
                         if (associationClosed.get() || relaySocket.isClosed) break
                         val clientEndpoint = clientUdpEndpoint.get() ?: continue
@@ -417,7 +467,7 @@ class Socks5Server(
                     }
                 }
 
-                val udpRelayJob = launch(Dispatchers.IO) {
+                val udpRelayJob = launch(proxyDispatcher) {
                     try {
                         val inBuf = ByteArray(65536)
                         val packet = DatagramPacket(inBuf, inBuf.size)
@@ -503,7 +553,7 @@ class Socks5Server(
                                         // Acquire shared permit BEFORE copying up to 65 KB and spawning coroutine
                                         if (!sharedUdpDnsSemaphore.tryAcquire()) continue
                                         val payloadCopy = inBuf.copyOfRange(dataOffset, len)
-                                        launch(Dispatchers.IO) {
+                                        launch(proxyDispatcher) {
                                             try {
                                                 if (associationClosed.get()) return@launch
                                                 val resolved = if (useRemoteDns) {
@@ -543,7 +593,7 @@ class Socks5Server(
                     }
                 }
 
-                val tcpMonitorJob = launch(Dispatchers.IO) {
+                val tcpMonitorJob = launch(proxyDispatcher) {
                     val dummy = ByteArray(64)
                     try {
                         while (isActive && running.get() && !associationClosed.get()) {
@@ -589,6 +639,9 @@ class Socks5Server(
             tunnelEngine.closeUdpConnection(connId)
             try { clientSocket.close() } catch (_: Exception) {}
             Log.d(tag, "UDP association cleaned up for connId=$connId")
+        }
+        } finally {
+            activeUdpAssociations.decrementAndGet()
         }
     }
 

@@ -693,4 +693,71 @@ class TunnelDnsResolverTest {
         assertFalse(com.eliyardo.omnia.settings.AppSettings.isValidIpAddress("..."))
         assertFalse(com.eliyardo.omnia.settings.AppSettings.isValidIpAddress("999.1.1.1"))
     }
+
+    @Test
+    fun hostnameDohAndDot_blockConnectWhenEndpointRouteGuardRejectsUnroutedIp() {
+        val guardCalls = mutableListOf<Pair<String, String>>()
+        var allowConnect = false
+        var tlsCalled = 0
+        val transport = FakeTransport(
+            udpHandler = { _, _, q -> buildAResponse(q, "9.9.9.9") },
+            tlsHandler = { _, _, _, _, written ->
+                tlsCalled++
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+                val q = DnsWireCodec.buildQuery("example.com", DnsWireCodec.TYPE_A, txId = 0x7777)
+                if (written.isNotEmpty() && written[0] == 'P'.code.toByte()) {
+                    val body = buildAResponse(q, "203.0.113.55")
+                    (hdr + "Content-Length: ${body.size}\r\n\r\n").toByteArray(Charsets.US_ASCII) + body
+                } else {
+                    val qLen = ((written[0].toInt() and 0xFF) shl 8) or (written[1].toInt() and 0xFF)
+                    val rawQ = written.copyOfRange(2, 2 + qLen)
+                    frameTcpQuery(buildAResponse(rawQ, "203.0.113.56"))
+                }
+            }
+        )
+
+        val dohCfg = DnsConfig(
+            protocol = DnsProtocol.DOH,
+            primary = DnsEndpoint.parse("https://dns.quad9.net/dns-query", DnsProtocol.DOH)!!
+        )
+        val dohResolver = TunnelDnsResolver(
+            config = dohCfg,
+            transport = transport,
+            endpointRouteGuard = { host, ip ->
+                guardCalls.add(host to ip)
+                allowConnect
+            }
+        )
+        dohResolver.updateServerPushedDns(listOf("10.8.0.1"))
+
+        // Guard returns false -> DoH must NOT invoke TLS transport
+        dohResolver.warmBootstrap()
+        assertEquals(listOf("dns.quad9.net" to "9.9.9.9"), guardCalls)
+        assertNull(dohResolver.resolveDomain("example.com"))
+        assertEquals("Unrouted DoH IP must never open a TLS socket", 0, tlsCalled)
+
+        // Once route is installed, guard returns true -> DoH succeeds
+        allowConnect = true
+        assertEquals("203.0.113.55", dohResolver.resolveDomain("example.com"))
+        assertEquals(1, tlsCalled)
+
+        // Also verify DoT obeys the guard
+        allowConnect = false
+        tlsCalled = 0
+        val dotCfg = DnsConfig(
+            protocol = DnsProtocol.DOT,
+            primary = DnsEndpoint.parse("dot://dns.quad9.net", DnsProtocol.DOT)!!
+        )
+        val dotResolver = TunnelDnsResolver(
+            config = dotCfg,
+            transport = transport,
+            endpointRouteGuard = { _, _ -> allowConnect }
+        )
+        dotResolver.updateServerPushedDns(listOf("10.8.0.1"))
+        assertNull(dotResolver.resolveDomain("example.com"))
+        assertEquals("Unrouted DoT IP must never open a TLS socket", 0, tlsCalled)
+        allowConnect = true
+        assertEquals("203.0.113.56", dotResolver.resolveDomain("example.com"))
+        assertEquals(1, tlsCalled)
+    }
 }
