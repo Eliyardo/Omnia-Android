@@ -1,6 +1,7 @@
 package com.eliyardo.omnia.proxy
 
 import com.eliyardo.omnia.tunnel.TunnelEngine
+import kotlinx.coroutines.launch
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -211,5 +212,117 @@ class HttpProxyProtocolTest {
         )
         assertTrue(getOk)
         assertEquals(0, getOut.size())
+    }
+
+    @Test
+    fun testSlowUploadSurvivesSocketTimeoutTicksWithinIdleLimit() = kotlinx.coroutines.runBlocking {
+        val server = HttpProxyServer(tunnelEngine = engine)
+        val payload = "hello".toByteArray(Charsets.US_ASCII)
+        val pausedStream = object : java.io.InputStream() {
+            private var step = 0
+            override fun read(): Int {
+                val b = ByteArray(1)
+                return if (read(b, 0, 1) < 0) -1 else b[0].toInt() and 0xFF
+            }
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                return when (step++) {
+                    0 -> { b[off] = payload[0]; b[off + 1] = payload[1]; 2 }
+                    1 -> throw java.net.SocketTimeoutException("simulated 30s tick")
+                    2 -> {
+                        val rem = payload.size - 2
+                        System.arraycopy(payload, 2, b, off, rem)
+                        rem
+                    }
+                    else -> -1
+                }
+            }
+        }
+        val out = java.io.ByteArrayOutputStream()
+        val ok = server.forwardSingleHttpRequestBody(
+            clientInput = pausedStream,
+            framing = HttpProxyServer.PlainHttpRequestFraming(contentLength = 5L, isChunked = false),
+            sendFn = { buf, off, len -> out.write(buf, off, len); len },
+            sendReadySignal = kotlinx.coroutines.channels.Channel(kotlinx.coroutines.channels.Channel.CONFLATED),
+            connectionClosed = java.util.concurrent.atomic.AtomicBoolean(false),
+            isActiveServer = { true }
+        )
+        assertTrue("Upload must survive SocketTimeoutException when within overall idle limit", ok)
+        assertEquals("hello", out.toString(Charsets.US_ASCII.name()))
+    }
+
+    @Test
+    fun testRelaySinglePlainHttpExchangeDeliversDelayedResponseAndEnforcesIdleTimeout() = kotlinx.coroutines.runBlocking {
+        val server = HttpProxyServer(tunnelEngine = engine)
+
+        // 1. Delayed response succeeds even when client half-closes (EOF) immediately after request
+        val respQueue = RelayByteQueue(1024)
+        val respOut = java.io.ByteArrayOutputStream()
+        val closed1 = java.util.concurrent.atomic.AtomicBoolean(false)
+        val sendReady1 = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        val delayedServerJob = launch(kotlinx.coroutines.Dispatchers.IO) {
+            kotlinx.coroutines.delay(120)
+            respQueue.trySend("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".toByteArray(Charsets.US_ASCII))
+            respQueue.close()
+        }
+        val forwarded = java.io.ByteArrayOutputStream()
+        try {
+            server.relaySinglePlainHttpExchange(
+                clientInput = ByteArrayInputStream("GET http://other.example/ HTTP/1.1\r\n\r\n".toByteArray(Charsets.US_ASCII)),
+                clientOutput = respOut,
+                framing = HttpProxyServer.PlainHttpRequestFraming(contentLength = null, isChunked = false),
+                dataQueue = respQueue,
+                connectionClosed = closed1,
+                sendReadySignal = sendReady1,
+                isActiveServer = { true },
+                idleTimeoutMs = 2_000L,
+                sendFn = { buf, off, len -> forwarded.write(buf, off, len); len },
+                ackFn = {},
+                abortCloseFn = {},
+                closeSocketFn = {},
+                dispatcher = kotlinx.coroutines.Dispatchers.IO
+            )
+            delayedServerJob.join()
+        } finally {
+            sendReady1.close()
+        }
+        assertEquals("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK", respOut.toString(Charsets.US_ASCII.name()))
+        assertEquals("Pipelined request bytes must be discarded, not forwarded", 0, forwarded.size())
+
+        // 2. Silent server aborts once idle timeout expires even with client still open (ticking timeouts)
+        val silentQueue = RelayByteQueue(1024)
+        val aborted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val closed2 = java.util.concurrent.atomic.AtomicBoolean(false)
+        val sendReady2 = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        val tickingClient = object : java.io.InputStream() {
+            override fun read(): Int {
+                Thread.sleep(30)
+                throw java.net.SocketTimeoutException("tick")
+            }
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                Thread.sleep(30)
+                throw java.net.SocketTimeoutException("tick")
+            }
+        }
+        try {
+            server.relaySinglePlainHttpExchange(
+                clientInput = tickingClient,
+                clientOutput = java.io.ByteArrayOutputStream(),
+                framing = HttpProxyServer.PlainHttpRequestFraming(contentLength = null, isChunked = false),
+                dataQueue = silentQueue,
+                connectionClosed = closed2,
+                sendReadySignal = sendReady2,
+                isActiveServer = { true },
+                idleTimeoutMs = 150L,
+                sendFn = { _, _, len -> len },
+                ackFn = {},
+                abortCloseFn = { aborted.set(true) },
+                closeSocketFn = {},
+                dispatcher = kotlinx.coroutines.Dispatchers.IO
+            )
+        } finally {
+            sendReady2.close()
+        }
+        assertTrue("Silent server must abort after idleTimeoutMs", aborted.get())
+        assertTrue(closed2.get())
     }
 }

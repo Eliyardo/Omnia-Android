@@ -46,7 +46,6 @@ object VpnRoutePolicy {
         splitTunnelApps: Set<String>,
         appPackageName: String,
         customDnsUpstreamIps: List<String> = emptyList(),
-        resolvedCustomDnsHostIps: List<String> = emptyList(),
         rerouteGwIpv6: Boolean = false
     ): Plan {
         val actualIp = assignedIp.ifEmpty { "10.8.0.2" }
@@ -75,7 +74,6 @@ object VpnRoutePolicy {
             buildSet {
                 add(TUN_DNS_INTERCEPT_IP)
                 addAll(customDnsUpstreamIps.map { it.trim() }.filter { it.isNotEmpty() })
-                addAll(resolvedCustomDnsHostIps.map { it.trim() }.filter { it.isNotEmpty() })
             }
         } else emptySet()
         for (ex in excludedRoutes) {
@@ -104,9 +102,8 @@ object VpnRoutePolicy {
         if (customDnsInterceptActive) {
             dnsServers.add(TUN_DNS_INTERCEPT_IP)
             hostDnsRoutes.add(TUN_DNS_INTERCEPT_IP)
-            // Route every custom DNS upstream/bootstrap/resolved-host IP literal (and pushed bootstrap DNS) into tun0
+            // Route every custom DNS upstream/bootstrap IP literal (and pushed bootstrap DNS) into tun0
             hostDnsRoutes.addAll(customDnsUpstreamIps)
-            hostDnsRoutes.addAll(resolvedCustomDnsHostIps)
             hostDnsRoutes.addAll(pushedDns)
         } else if (pushedDns.isNotEmpty()) {
             // Validate every server-pushed DNS entry before suppressing fallback DNS
@@ -164,56 +161,6 @@ object VpnRoutePolicy {
             allowedPackages = allowed,
             disallowedPackages = disallowed
         )
-    }
-
-    /**
-     * Returns true iff [ip] is a valid IPv4 literal covered by a route in [routes]
-     * that is strictly more specific than any matching entry in [excludedRoutes].
-     */
-    fun isIpv4CoveredByRoutes(
-        ip: String,
-        routes: List<RouteEntry>,
-        excludedRoutes: List<RouteEntry> = emptyList()
-    ): Boolean {
-        val target = parseIpv4ToLong(ip) ?: return false
-        var bestInclude = -1
-        for (entry in routes) {
-            if (entry.address.contains(':') || entry.prefix !in 0..32) continue
-            val network = parseIpv4ToLong(entry.address) ?: continue
-            if (ipv4MatchesPrefix(target, network, entry.prefix) && entry.prefix > bestInclude) {
-                bestInclude = entry.prefix
-            }
-        }
-        if (bestInclude < 0) return false
-        var bestExclude = -1
-        for (entry in excludedRoutes) {
-            if (entry.address.contains(':') || entry.prefix !in 0..32) continue
-            val network = parseIpv4ToLong(entry.address) ?: continue
-            if (ipv4MatchesPrefix(target, network, entry.prefix) && entry.prefix > bestExclude) {
-                bestExclude = entry.prefix
-            }
-        }
-        return bestInclude > bestExclude
-    }
-
-    private fun parseIpv4ToLong(ip: String): Long? {
-        val trimmed = ip.trim()
-        val parts = trimmed.split('.')
-        if (parts.size != 4) return null
-        var result = 0L
-        for (p in parts) {
-            if (p.isEmpty() || p.length > 3 || !p.all { it in '0'..'9' }) return null
-            val v = p.toIntOrNull() ?: return null
-            if (v !in 0..255) return null
-            result = (result shl 8) or v.toLong()
-        }
-        return result
-    }
-
-    private fun ipv4MatchesPrefix(ip: Long, network: Long, prefix: Int): Boolean {
-        if (prefix == 0) return true
-        val mask = (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
-        return (ip and mask) == (network and mask)
     }
 
     internal fun parseCidr(raw: String): RouteEntry? {

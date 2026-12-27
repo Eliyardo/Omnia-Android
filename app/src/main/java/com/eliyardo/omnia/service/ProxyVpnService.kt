@@ -180,52 +180,15 @@ class ProxyVpnService : VpnService() {
 
     @Volatile private var sessionMeta = ActiveSessionMeta()
     @Volatile private var lastAppliedTunDnsIps: Set<String> = emptySet()
-    @Volatile private var lastAppliedCustomDnsConfig: DnsConfig? = null
-    @Volatile private var activeTunRoutePlan: VpnRoutePolicy.Plan? = null
-    private val customDnsHostIpsLock = Any()
-    private val resolvedCustomDnsHostIps = LinkedHashSet<String>()
+    // Fail-closed until establishVpnInterface confirms a 0.0.0.0/0 default route is installed in tun0
+    @Volatile private var activeTunAllowHostnameDns: Boolean = false
 
     private fun createTunDnsResolver(dnsConfig: DnsConfig): TunnelDnsResolver {
         return TunnelDnsResolver(
             config = dnsConfig,
-            transport = DirectInTunnelTransport(),
-            endpointRouteGuard = { hostname, connectIp -> ensureCustomDnsHostIpRouted(hostname, connectIp) }
-        )
-    }
-
-    private fun ensureCustomDnsHostIpRouted(hostname: String, connectIp: String): Boolean {
-        if (!AppSettings.isValidIpAddress(connectIp) || connectIp.contains(':')) return false
-        val plan = activeTunRoutePlan
-        if (plan != null && VpnRoutePolicy.isIpv4CoveredByRoutes(connectIp, plan.routes, plan.excludedRoutes)) {
-            return true
-        }
-        val added = synchronized(customDnsHostIpsLock) {
-            if (resolvedCustomDnsHostIps.size >= 16 && connectIp !in resolvedCustomDnsHostIps) {
-                resolvedCustomDnsHostIps.iterator().let { it.next(); it.remove() }
-            }
-            resolvedCustomDnsHostIps.add(connectIp)
-        }
-        if (added) {
-            val msg = "Resolved DoH/DoT host $hostname -> $connectIp requires /32 route in split-route TUN mode; rebuilding tun0"
-            Log.i(TAG, msg)
-            TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "DNS", msg)
-            scheduleTunDnsModeReconnect(msg)
-        }
-        // Fail closed: never allow an unprotected socket to connect to an unrouted IP
-        return false
-    }
-
-    private fun maybeWarmSplitRouteDnsBootstrap() {
-        val resolver = activeTunDnsResolver ?: return
-        val cfg = buildActiveCustomDnsConfig() ?: return
-        val plan = activeTunRoutePlan ?: return
-        if (!activeTunInterceptEnabled || !cfg.requiresBootstrap) return
-        if (plan.routes.any { it.address == "0.0.0.0" && it.prefix == 0 }) return
-        if (cachedServerPushedDns.isEmpty() && cfg.bootstrapEndpoint == null) return
-        val gen = sessionGeneration
-        ensureServiceScope().launch(Dispatchers.IO) {
-            if (isUserInitiatedDisconnect || sessionGeneration != gen) return@launch
-            resolver.warmBootstrap()
+            transport = DirectInTunnelTransport()
+        ).also {
+            it.allowHostnameEndpoints = activeTunAllowHostnameDns
         }
     }
 
@@ -502,12 +465,9 @@ class ProxyVpnService : VpnService() {
         val shouldInterceptTunDns = snapshot.isTunMode && activeDnsCfg != null
         val previousTun = activeTunDnsResolver
         activeTunInterceptEnabled = shouldInterceptTunDns
+        activeTunAllowHostnameDns = false
         lastAppliedTunDnsIps = collectCustomDnsIpLiterals(activeDnsCfg)
         cachedServerPushedDns = emptyList()
-        if (activeDnsCfg != lastAppliedCustomDnsConfig) {
-            synchronized(customDnsHostIpsLock) { resolvedCustomDnsHostIps.clear() }
-            lastAppliedCustomDnsConfig = activeDnsCfg
-        }
         activeTunDnsResolver = if (shouldInterceptTunDns) {
             createTunDnsResolver(activeDnsCfg!!).also {
                 it.updateServerPushedDns(cachedServerPushedDns)
@@ -645,9 +605,6 @@ class ProxyVpnService : VpnService() {
             }
             if (list.isNotEmpty()) {
                 TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_INFO, "DNS", "Server pushed DNS: ${list.joinToString(", ")}")
-                if (activeSessionIsTun) {
-                    maybeWarmSplitRouteDnsBootstrap()
-                }
             }
         }
         tunnelEngine.onTunDnsQueryCallback = { query ->
@@ -823,7 +780,6 @@ class ProxyVpnService : VpnService() {
                 } else emptyList(),
                 customDnsInterceptActive = activeTunInterceptEnabled && activeDnsCfg != null,
                 customDnsUpstreamIps = customUpstreamIps,
-                resolvedCustomDnsHostIps = synchronized(customDnsHostIpsLock) { resolvedCustomDnsHostIps.toList() },
                 splitTunnelEnabled = cachedSplitTunnelEnabled,
                 splitTunnelMode = cachedSplitTunnelMode,
                 splitTunnelApps = cachedSplitTunnelApps,
@@ -933,14 +889,25 @@ class ProxyVpnService : VpnService() {
                 oldInterface = vpnInterface
                 vpnInterface = pfd
             }
-            activeTunRoutePlan = plan
+            val hasDefaultRouteIpv4 = plan.routes.any { it.address == "0.0.0.0" && it.prefix == 0 }
+            activeTunAllowHostnameDns = hasDefaultRouteIpv4
+            activeTunDnsResolver?.allowHostnameEndpoints = hasDefaultRouteIpv4
+            if (!hasDefaultRouteIpv4 && activeTunInterceptEnabled && activeDnsCfg != null && activeDnsCfg.requiresBootstrap) {
+                val hasAnyIpEndpoint = activeDnsCfg.primary.isIpLiteral || (activeDnsCfg.secondary?.isIpLiteral == true)
+                val msg = if (hasAnyIpEndpoint) {
+                    "Split-route TUN mode (no redirect-gateway): blocking hostname DoH/DoT endpoint; using IP-literal endpoint only to prevent DNS leaks."
+                } else {
+                    "Split-route TUN mode (no redirect-gateway) requires an IP-literal DoH/DoT endpoint (e.g. https://9.9.9.9/dns-query). Blocking hostname resolver to prevent DNS leaks."
+                }
+                Log.e(TAG, msg)
+                TunnelLogBuffer.log(TunnelLogBuffer.LEVEL_ERROR, "DNS", msg)
+            }
             lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetVpnInterfacePresent(true))
             lifecycle.reduce(TunnelLifecycleStateMachine.Event.SetInternalReconnect(false))
             isInternalReconnect = false
             try { oldInterface?.close() } catch (_: Exception) {}
             val fd = dupPfd.detachFd()
             Log.i(TAG, "VpnService.Builder.establish() successful: fd=$fd")
-            maybeWarmSplitRouteDnsBootstrap()
             fd
         } catch (e: Exception) {
             Log.e(TAG, "Failed establishing VpnService builder", e)
@@ -1028,14 +995,9 @@ class ProxyVpnService : VpnService() {
             _usingFallbackDns.value = false
             proxyManager.updateDns(remoteDns = true, dnsConfig = dnsConfig)
             val newUpstreamIps = collectCustomDnsIpLiterals(dnsConfig)
-            val configChanged = dnsConfig != lastAppliedCustomDnsConfig
-            if (configChanged) {
-                synchronized(customDnsHostIpsLock) { resolvedCustomDnsHostIps.clear() }
-                lastAppliedCustomDnsConfig = dnsConfig
-            }
             val ipsChanged = newUpstreamIps != lastAppliedTunDnsIps
-            if (!wasInitial && isTunConnectedOrConnecting && (!activeTunInterceptEnabled || ipsChanged || configChanged)) {
-                scheduleTunDnsModeReconnect("Custom DNS configuration changed; reconnecting tunnel to rebuild /32 routes")
+            if (!wasInitial && isTunConnectedOrConnecting && (!activeTunInterceptEnabled || ipsChanged)) {
+                scheduleTunDnsModeReconnect("Custom DNS upstream IPs changed; reconnecting tunnel to rebuild /32 routes")
             } else {
                 lastAppliedTunDnsIps = newUpstreamIps
                 val previousTun = activeTunDnsResolver
@@ -1162,9 +1124,7 @@ class ProxyVpnService : VpnService() {
                 if (sessionGeneration != disconnectGen) return@launch
                 recordSessionMeta(null, null, null, null, "")
                 lastAppliedTunDnsIps = emptySet()
-                lastAppliedCustomDnsConfig = null
-                activeTunRoutePlan = null
-                synchronized(customDnsHostIpsLock) { resolvedCustomDnsHostIps.clear() }
+                activeTunAllowHostnameDns = false
                 _captivePortalDetected.value = false
                 ConnectionSessionHolder.clear()
                 proxyManager.stopSuspend()
@@ -1522,9 +1482,7 @@ class ProxyVpnService : VpnService() {
         activeTunDnsResolver?.cancel(); activeTunDnsResolver = null
         activeTunInterceptEnabled = false
         lastAppliedTunDnsIps = emptySet()
-        lastAppliedCustomDnsConfig = null
-        activeTunRoutePlan = null
-        synchronized(customDnsHostIpsLock) { resolvedCustomDnsHostIps.clear() }
+        activeTunAllowHostnameDns = false
         isInternalReconnect = false
         isAlwaysOnSession = false
         cachedServerPushedDns = emptyList()

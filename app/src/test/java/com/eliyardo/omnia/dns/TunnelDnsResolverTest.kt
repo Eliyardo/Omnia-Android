@@ -695,9 +695,7 @@ class TunnelDnsResolverTest {
     }
 
     @Test
-    fun hostnameDohAndDot_blockConnectWhenEndpointRouteGuardRejectsUnroutedIp() {
-        val guardCalls = mutableListOf<Pair<String, String>>()
-        var allowConnect = false
+    fun hostnameDohAndDot_failClosedWithoutBootstrapOrTlsWhenDisallowed() {
         var tlsCalled = 0
         val transport = FakeTransport(
             udpHandler = { _, _, q -> buildAResponse(q, "9.9.9.9") },
@@ -720,44 +718,32 @@ class TunnelDnsResolverTest {
             protocol = DnsProtocol.DOH,
             primary = DnsEndpoint.parse("https://dns.quad9.net/dns-query", DnsProtocol.DOH)!!
         )
-        val dohResolver = TunnelDnsResolver(
-            config = dohCfg,
-            transport = transport,
-            endpointRouteGuard = { host, ip ->
-                guardCalls.add(host to ip)
-                allowConnect
-            }
-        )
+        val dohResolver = TunnelDnsResolver(config = dohCfg, transport = transport)
         dohResolver.updateServerPushedDns(listOf("10.8.0.1"))
+        dohResolver.allowHostnameEndpoints = false
 
-        // Guard returns false -> DoH must NOT invoke TLS transport
-        dohResolver.warmBootstrap()
-        assertEquals(listOf("dns.quad9.net" to "9.9.9.9"), guardCalls)
         assertNull(dohResolver.resolveDomain("example.com"))
-        assertEquals("Unrouted DoH IP must never open a TLS socket", 0, tlsCalled)
+        assertEquals("Disallowed hostname DoH must not query bootstrap DNS", 0, transport.udpCalls.size)
+        assertEquals("Disallowed hostname DoH must never open a TLS socket", 0, tlsCalled)
 
-        // Once route is installed, guard returns true -> DoH succeeds
-        allowConnect = true
+        // When enabled (full-tunnel TUN or Proxy mode), hostname DoH resolves normally
+        dohResolver.allowHostnameEndpoints = true
         assertEquals("203.0.113.55", dohResolver.resolveDomain("example.com"))
         assertEquals(1, tlsCalled)
 
-        // Also verify DoT obeys the guard
-        allowConnect = false
+        // Hostname primary + IP-literal secondary in split-route mode skips primary and uses secondary
         tlsCalled = 0
-        val dotCfg = DnsConfig(
+        transport.udpCalls.clear()
+        val mixedCfg = DnsConfig(
             protocol = DnsProtocol.DOT,
-            primary = DnsEndpoint.parse("dot://dns.quad9.net", DnsProtocol.DOT)!!
+            primary = DnsEndpoint.parse("dot://dns.quad9.net", DnsProtocol.DOT)!!,
+            secondary = DnsEndpoint.parse("9.9.9.9", DnsProtocol.UDP)!!
         )
-        val dotResolver = TunnelDnsResolver(
-            config = dotCfg,
-            transport = transport,
-            endpointRouteGuard = { _, _ -> allowConnect }
-        )
-        dotResolver.updateServerPushedDns(listOf("10.8.0.1"))
-        assertNull(dotResolver.resolveDomain("example.com"))
-        assertEquals("Unrouted DoT IP must never open a TLS socket", 0, tlsCalled)
-        allowConnect = true
-        assertEquals("203.0.113.56", dotResolver.resolveDomain("example.com"))
-        assertEquals(1, tlsCalled)
+        val mixedResolver = TunnelDnsResolver(config = mixedCfg, transport = transport)
+        mixedResolver.updateServerPushedDns(listOf("10.8.0.1"))
+        mixedResolver.allowHostnameEndpoints = false
+        assertEquals("9.9.9.9", mixedResolver.resolveDomain("example.com"))
+        assertEquals(0, tlsCalled)
+        assertEquals(listOf("9.9.9.9" to 53), transport.udpCalls)
     }
 }

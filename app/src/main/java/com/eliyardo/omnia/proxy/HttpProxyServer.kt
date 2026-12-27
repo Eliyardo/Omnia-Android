@@ -12,6 +12,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.Base64
 import java.util.Locale
@@ -390,7 +391,6 @@ class HttpProxyServer(
                 isActiveServer = { running.get() },
                 idleTimeoutMs = RELAY_IDLE_TIMEOUT_MS,
                 sendFn = { buf, off, len -> tunnelEngine.sendData(connId, buf, off, len) },
-                shutdownWriteFn = { tunnelEngine.shutdownWrite(connId) },
                 ackFn = { len -> tunnelEngine.acknowledgeData(connId, len) },
                 abortCloseFn = {
                     tunnelEngine.closeConnection(connId)
@@ -417,7 +417,6 @@ class HttpProxyServer(
         isActiveServer: () -> Boolean,
         idleTimeoutMs: Long,
         sendFn: (ByteArray, Int, Int) -> Int,
-        shutdownWriteFn: () -> Unit,
         ackFn: (Int) -> Unit,
         abortCloseFn: () -> Unit,
         closeSocketFn: () -> Unit,
@@ -442,9 +441,41 @@ class HttpProxyServer(
                         connectionClosed.set(true)
                         dataQueue.closeAndDrain()
                         abortCloseFn()
-                    } else if (!connectionClosed.get() && isActiveServer()) {
-                        // Never read or forward a pipelined/reused second request to the first origin
-                        shutdownWriteFn()
+                        return@launch
+                    }
+
+                    // Do NOT send TCP FIN (shutdownWrite): some HTTP servers drop responses on early half-close.
+                    // Instead, stop forwarding client bytes and enforce the shared idle timeout until responseJob ends.
+                    val discardBuf = ByteArray(4096)
+                    var clientEof = false
+                    while (isActive && !connectionClosed.get() && isActiveServer()) {
+                        if (System.nanoTime() - lastActivityTimeNs.get() > idleTimeoutNs) {
+                            Log.d(tag, "Plain HTTP response idle timeout exceeded")
+                            connectionClosed.set(true)
+                            dataQueue.closeAndDrain()
+                            abortCloseFn()
+                            return@launch
+                        }
+                        if (clientEof) {
+                            val pollMs = minOf(RELAY_READ_TICK_MS.toLong(), idleTimeoutMs.coerceAtLeast(1L))
+                            delay(pollMs)
+                            continue
+                        }
+                        try {
+                            val n = clientInput.read(discardBuf)
+                            if (n < 0) {
+                                // Client may have called shutdownOutput() while still waiting for the response;
+                                // keep watching the idle timeout without aborting early or forwarding further bytes.
+                                clientEof = true
+                            }
+                        } catch (_: SocketTimeoutException) {
+                            continue
+                        } catch (_: IOException) {
+                            connectionClosed.set(true)
+                            dataQueue.closeAndDrain()
+                            abortCloseFn()
+                            return@launch
+                        }
                     }
                 }
 
@@ -503,12 +534,40 @@ class HttpProxyServer(
             return off == length
         }
 
+        fun readByteWithIdle(): Int {
+            while (!connectionClosed.get() && isActiveServer()) {
+                try {
+                    val b = clientInput.read()
+                    if (b >= 0) lastActivityTimeNs.set(System.nanoTime())
+                    return b
+                } catch (_: SocketTimeoutException) {
+                    // Survive per-read socket ticks during slow uploads as long as overall idle limit holds
+                    if (System.nanoTime() - lastActivityTimeNs.get() > idleTimeoutNs) return -1
+                    continue
+                }
+            }
+            return -1
+        }
+
+        fun readChunkWithIdle(buf: ByteArray, maxLen: Int): Int {
+            while (!connectionClosed.get() && isActiveServer()) {
+                try {
+                    val n = clientInput.read(buf, 0, maxLen)
+                    if (n > 0) lastActivityTimeNs.set(System.nanoTime())
+                    return n
+                } catch (_: SocketTimeoutException) {
+                    if (System.nanoTime() - lastActivityTimeNs.get() > idleTimeoutNs) return -1
+                    continue
+                }
+            }
+            return -1
+        }
+
         fun readAsciiLine(): String? {
             val sb = StringBuilder()
             while (sb.length < MAX_CHUNK_LINE_BYTES) {
-                val b = clientInput.read()
+                val b = readByteWithIdle()
                 if (b < 0) return null
-                lastActivityTimeNs.set(System.nanoTime())
                 if (b == '\n'.code) {
                     if (sb.isEmpty() || sb[sb.length - 1] != '\r') return null
                     sb.setLength(sb.length - 1)
@@ -546,15 +605,14 @@ class HttpProxyServer(
                         if (!sendAll(headerBytes, headerBytes.size)) return false
                         var rem = chunkSize
                         while (rem > 0 && !connectionClosed.get() && isActiveServer()) {
-                            val n = clientInput.read(buf, 0, minOf(buf.size, rem))
+                            val n = readChunkWithIdle(buf, minOf(buf.size, rem))
                             if (n <= 0) return false
-                            lastActivityTimeNs.set(System.nanoTime())
                             if (!sendAll(buf, n)) return false
                             rem -= n
                         }
                         if (rem > 0) return false
-                        val r = clientInput.read()
-                        val lf = clientInput.read()
+                        val r = readByteWithIdle()
+                        val lf = readByteWithIdle()
                         if (r != '\r'.code || lf != '\n'.code) return false
                         val crlf = "\r\n".toByteArray(Charsets.US_ASCII)
                         if (!sendAll(crlf, crlf.size)) return false
@@ -566,9 +624,8 @@ class HttpProxyServer(
                     var rem = framing.contentLength
                     while (rem > 0L && !connectionClosed.get() && isActiveServer()) {
                         val toRead = minOf(buf.size.toLong(), rem).toInt()
-                        val n = clientInput.read(buf, 0, toRead)
+                        val n = readChunkWithIdle(buf, toRead)
                         if (n <= 0) return false
-                        lastActivityTimeNs.set(System.nanoTime())
                         if (!sendAll(buf, n)) return false
                         rem -= n.toLong()
                     }

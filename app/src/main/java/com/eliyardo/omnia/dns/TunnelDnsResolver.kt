@@ -802,9 +802,14 @@ private fun readFully(input: InputStream, target: ByteArray, length: Int): Boole
 class TunnelDnsResolver(
     private val config: DnsConfig,
     private val transport: TunnelDnsTransport,
-    private val timeoutMs: Int = DEFAULT_TIMEOUT_MS,
-    private val endpointRouteGuard: ((hostname: String, connectIp: String) -> Boolean)? = null
+    private val timeoutMs: Int = DEFAULT_TIMEOUT_MS
 ) {
+    /**
+     * In split-route TUN mode (no 0.0.0.0/0 route), hostname-based DoH/DoT endpoints
+     * are refused so unprotected sockets can never bypass tun0.
+     */
+    @Volatile
+    var allowHostnameEndpoints: Boolean = true
     companion object {
         private const val TAG = "TunnelDnsResolver"
         private const val DEFAULT_TIMEOUT_MS = 5_000
@@ -880,21 +885,6 @@ class TunnelDnsResolver(
 
     fun cancel() {
         transport.cancelAll()
-    }
-
-    /**
-     * Proactively resolves any hostname-based DoH/DoT endpoints via the bootstrap transport
-     * and notifies [endpointRouteGuard] so split-route TUN mode can install /32 routes before queries arrive.
-     */
-    fun warmBootstrap() {
-        val guard = endpointRouteGuard ?: return
-        val endpoints = listOfNotNull(config.primary, config.secondary)
-        for (ep in endpoints) {
-            if ((ep.protocol == DnsProtocol.DOH || ep.protocol == DnsProtocol.DOT) && !ep.isIpLiteral) {
-                val ip = resolveConnectIp(ep) ?: continue
-                guard(ep.host, ip)
-            }
-        }
     }
 
     /**
@@ -1074,10 +1064,10 @@ class TunnelDnsResolver(
         expectedQtype: Int?,
         expectedQclass: Int?
     ): ByteArray? {
-        val connectIp = resolveConnectIp(endpoint) ?: return null
-        if (!endpoint.isIpLiteral && endpointRouteGuard != null && !endpointRouteGuard.invoke(endpoint.host, connectIp)) {
+        if (!endpoint.isIpLiteral && !allowHostnameEndpoints) {
             return null
         }
+        val connectIp = resolveConnectIp(endpoint) ?: return null
         val expectedTxId = if (queryWire.size >= 2) {
             ((queryWire[0].toInt() and 0xFF) shl 8) or (queryWire[1].toInt() and 0xFF)
         } else null
@@ -1104,10 +1094,10 @@ class TunnelDnsResolver(
         expectedQtype: Int?,
         expectedQclass: Int?
     ): ByteArray? {
-        val connectIp = resolveConnectIp(endpoint) ?: return null
-        if (!endpoint.isIpLiteral && endpointRouteGuard != null && !endpointRouteGuard.invoke(endpoint.host, connectIp)) {
+        if (!endpoint.isIpLiteral && !allowHostnameEndpoints) {
             return null
         }
+        val connectIp = resolveConnectIp(endpoint) ?: return null
         val hostHeader = buildHostHeader(endpoint)
         val requestHeader = buildString {
             append("POST ").append(endpoint.path).append(" HTTP/1.1\r\n")
